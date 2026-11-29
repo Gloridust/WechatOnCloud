@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { after, test } from 'node:test';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync, existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter, once } from 'node:events';
@@ -35,7 +35,14 @@ const {
   encodeGrayPng,
   extractGrayRows,
   parsePngDimensions,
+  parseWechatVideoId,
+  parseWechatVideoInspect,
+  parseWechatVideoList,
+  VideoInspectError,
+  WECHAT_INSPECT_VIDEO_SCRIPT,
+  WECHAT_LIST_VIDEOS_SCRIPT,
 } = await import('../src/mcp-desktop.js');
+const { truncateUtf8Buffer } = await import('../src/docker.js');
 
 // ---------- A fake xdotool that keeps the `mousemove --sync` behaviour of xdotool 3.20160805.1 ----------
 // (Debian bookworm, the instance image): --sync waits for the pointer to LEAVE its previous position, polling
@@ -488,4 +495,127 @@ test('fingerprint filter graph yields native 1:1 header + editor crops of one fr
   const editor = extractGrayRows(combined.stdout, v.pw, v.hh, v.ew, v.eh);
   assert.ok(header.equals(crop(v.hw, v.hh, v.hx, v.hy)), 'header block must equal a direct native crop');
   assert.ok(editor.equals(crop(v.ew, v.eh, v.ex, v.ey)), 'editor block must equal a direct native crop');
+});
+
+// ---------- clipboard text truncation & unencrypted WeChat video helpers ----------
+test('truncateUtf8Buffer preserves valid UTF-8 boundaries for ASCII, CJK, and 4-byte emoji', () => {
+  assert.deepEqual(truncateUtf8Buffer(Buffer.from('hello', 'utf8'), 10), {
+    text: 'hello',
+    bytes: 5,
+    truncated: false,
+  });
+  // '你好世界' = 12 bytes (3 bytes per char); cutting at 7 bytes must keep '你好' (6 bytes)
+  const cjk = truncateUtf8Buffer(Buffer.from('你好世界', 'utf8'), 7);
+  assert.equal(cjk.text, '你好');
+  assert.equal(cjk.bytes, 6);
+  assert.equal(cjk.truncated, true);
+  assert.equal(cjk.text.includes('\ufffd'), false);
+
+  // 'a😀b' = 1 + 4 + 1 = 6 bytes; cutting at 3 bytes must keep 'a' (1 byte), cutting at 5 keeps 'a😀'
+  const em1 = truncateUtf8Buffer(Buffer.from('a😀b', 'utf8'), 3);
+  assert.deepEqual(em1, { text: 'a', bytes: 1, truncated: true });
+  const em2 = truncateUtf8Buffer(Buffer.from('a😀b', 'utf8'), 5);
+  assert.deepEqual(em2, { text: 'a😀', bytes: 5, truncated: true });
+});
+
+test('parseWechatVideoId validates opaque IDs and blocks path traversal or injection', () => {
+  const stem = 'a'.repeat(32);
+  assert.deepEqual(parseWechatVideoId(`2026-11/${stem}`), { accountIndex: 0, ym: '2026-11', stem });
+  assert.deepEqual(parseWechatVideoId(`1/2026-11/${stem}`), { accountIndex: 1, ym: '2026-11', stem });
+  for (const bad of [
+    '',
+    '../2026-11/' + stem,
+    '2026-11/../../etc/passwd',
+    '2026-11/' + stem + ';rm -rf /',
+    'wxid_secret/2026-11/' + stem,
+    '2026-11/short',
+  ]) {
+    assert.throws(() => parseWechatVideoId(bad), VideoInspectError);
+  }
+});
+
+test('WECHAT_LIST_VIDEOS_SCRIPT and WECHAT_INSPECT_VIDEO_SCRIPT work end-to-end without exposing wxid (real ffmpeg)', { timeout: 30_000 }, (t) => {
+  if (spawnSync('ffmpeg', ['-version']).status !== 0) return t.skip('ffmpeg not installed');
+  const root = mkdtempSync(join(dir, 'xwechat-'));
+  const secretWxid = 'wxid_private_never_leak_9999';
+  const ymDir = join(root, secretWxid, 'msg', 'video', '2026-11');
+  mkdirSync(ymDir, { recursive: true });
+
+  const stemA = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
+  const stemB = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  const mp4A = join(ymDir, `${stemA}.mp4`);
+  const jpgA = join(ymDir, `${stemA}.jpg`);
+  const thumbB = join(ymDir, `${stemB}_thumb.jpg`);
+
+  // Generate a real 2-second test MP4 and two valid JPEGs via ffmpeg
+  const genMp4 = spawnSync('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'testsrc2=size=320x240:rate=10',
+    '-t', '2', '-pix_fmt', 'yuv420p', mp4A,
+  ]);
+  assert.equal(genMp4.status, 0, genMp4.stderr?.toString());
+  const genJpg = spawnSync('ffmpeg', [
+    '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'lavfi', '-i', 'color=c=blue:s=160x120',
+    '-frames:v', '1', jpgA,
+  ]);
+  assert.equal(genJpg.status, 0, genJpg.stderr?.toString());
+  writeFileSync(thumbB, readFileSync(jpgA));
+
+  // Make stemA newer than stemB
+  utimesSync(thumbB, 1793500000, 1793500000);
+  utimesSync(mp4A, 1793505600, 1793505600);
+
+  const env = { ...process.env, WOC_XWECHAT_ROOT: root };
+  const listRes = spawnSync('bash', ['-c', WECHAT_LIST_VIDEOS_SCRIPT], { env, encoding: 'utf8', timeout: 10_000 });
+  assert.equal(listRes.status, 0, listRes.stderr);
+  assert.equal(listRes.stdout.includes(secretWxid), false, 'stdout must never leak wxid');
+
+  const items = parseWechatVideoList(listRes.stdout, 10);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].videoId, `2026-11/${stemA}`);
+  assert.equal(items[0].status, 'downloaded');
+  assert.ok(items[0].sizeBytes > 0);
+  assert.equal(items[0].hasThumbnail, true);
+  assert.equal(items[1].videoId, `2026-11/${stemB}`);
+  assert.equal(items[1].status, 'thumbnail_only');
+  assert.equal(items[1].sizeBytes, 0);
+
+  // Inspect downloaded MP4 -> extracts 3 real JPEG keyframes without ffprobe or temp files
+  const inspMp4 = spawnSync('bash', ['-c', WECHAT_INSPECT_VIDEO_SCRIPT, 'woc-video', '0', '2026-11', stemA, '3', '320'], {
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.equal(inspMp4.status, 0, inspMp4.stderr);
+  assert.equal(inspMp4.stdout.includes(secretWxid), false);
+  const parsedMp4 = parseWechatVideoInspect(inspMp4.stdout, `2026-11/${stemA}`, 42);
+  assert.equal(parsedMp4.videoStatus, 'original');
+  assert.equal(parsedMp4.frames.length, 3);
+  assert.equal(parsedMp4.width, 320);
+  assert.equal(parsedMp4.height, 240);
+  assert.ok((parsedMp4.durationSec ?? 0) >= 1.8 && (parsedMp4.durationSec ?? 0) <= 2.3);
+  for (const f of parsedMp4.frames) {
+    assert.deepEqual([...f.jpeg.subarray(0, 3)], [0xff, 0xd8, 0xff]);
+  }
+
+  // Inspect thumbnail-only video -> graceful fallback to cover JPEG
+  const inspThumb = spawnSync('bash', ['-c', WECHAT_INSPECT_VIDEO_SCRIPT, 'woc-video', '0', '2026-11', stemB, '0', '1024'], {
+    env,
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(inspThumb.status, 0, inspThumb.stderr);
+  const parsedThumb = parseWechatVideoInspect(inspThumb.stdout, `2026-11/${stemB}`, 10);
+  assert.equal(parsedThumb.videoStatus, 'thumbnail_only');
+  assert.equal(parsedThumb.frames.length, 1);
+
+  // Missing video exits cleanly with code 4
+  const inspMissing = spawnSync('bash', ['-c', WECHAT_INSPECT_VIDEO_SCRIPT, 'woc-video', '0', '2026-11', 'c'.repeat(32), '0', '1024'], {
+    env,
+    encoding: 'utf8',
+    timeout: 10_000,
+  });
+  assert.equal(inspMissing.status, 4);
+  assert.match(inspMissing.stderr, /video_not_found/);
 });

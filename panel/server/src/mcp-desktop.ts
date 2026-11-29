@@ -226,10 +226,11 @@ export function collectDemuxedStream(
     stderr: { write: (b: Buffer) => void },
   ) => void,
   inspectExec: () => Promise<{ Running?: boolean; ExitCode?: number | null }>,
-  opts: { timeoutMs?: number; maxBytes?: number } = {},
+  opts: { timeoutMs?: number; maxBytes?: number; label?: string } = {},
 ): Promise<Buffer> {
   const timeoutMs = opts.timeoutMs ?? 10000;
   const maxBytes = opts.maxBytes ?? MAX_SCREENSHOT_BYTES;
+  const label = opts.label ?? '截屏';
   return new Promise<Buffer>((resolve, reject) => {
     let settled = false;
     let ended = false;
@@ -247,7 +248,7 @@ export function collectDemuxedStream(
     };
 
     const timer = timeoutMs
-      ? setTimeout(() => fail(new Error('截屏执行超时')), timeoutMs)
+      ? setTimeout(() => fail(new Error(`${label}执行超时`)), timeoutMs)
       : undefined;
 
     const stdout = {
@@ -255,7 +256,7 @@ export function collectDemuxedStream(
         if (settled) return;
         totalBytes += b.length;
         if (totalBytes > maxBytes) {
-          fail(new Error(`截屏结果超出上限（>${maxBytes} 字节）`));
+          fail(new Error(`${label}结果超出上限（>${maxBytes} 字节）`));
           return;
         }
         outChunks.push(Buffer.from(b));
@@ -269,7 +270,7 @@ export function collectDemuxedStream(
 
     demux(stream, stdout, stderr);
     stream.on('close', () => {
-      if (!ended && !settled) fail(new Error('截屏连接异常中断'));
+      if (!ended && !settled) fail(new Error(`${label}连接异常中断`));
     });
     stream.on('end', async () => {
       ended = true;
@@ -281,11 +282,11 @@ export function collectDemuxedStream(
         settled = true;
         if (timer) clearTimeout(timer);
         if (info.Running || info.ExitCode == null) {
-          reject(new Error('无法确认截屏进程已结束'));
+          reject(new Error(`无法确认${label}进程已结束`));
           return;
         }
         if (info.ExitCode !== 0) {
-          reject(new Error((err || `截屏命令失败，退出码 ${info.ExitCode}`).trim()));
+          reject(new Error((err || `${label}命令失败，退出码 ${info.ExitCode}`).trim()));
           return;
         }
         resolve(Buffer.concat(outChunks));
@@ -300,13 +301,14 @@ export function collectDemuxedStream(
   });
 }
 
-// 在实例容器内执行命令并直接收集原始二进制 stdout（用于内存截屏，带超时和字节上限）。
+// 在实例容器内执行命令并直接收集原始二进制 stdout（用于内存截屏/视频抽帧，带超时和字节上限）。
 async function execCaptureBuffer(
   inst: Instance,
   cmd: string[],
   user = 'abc',
   timeoutMs = 10000,
   maxBytes = MAX_SCREENSHOT_BYTES,
+  label = '截屏',
 ): Promise<Buffer> {
   const c = docker.getContainer(inst.containerName);
   const exec = await execCreate(c, { Cmd: cmd, AttachStdout: true, AttachStderr: true, Tty: false, User: user });
@@ -315,7 +317,7 @@ async function execCaptureBuffer(
     stream,
     (s, stdout, stderr) => docker.modem.demuxStream(s, stdout as any, stderr as any),
     () => exec.inspect(),
-    { timeoutMs, maxBytes },
+    { timeoutMs, maxBytes, label },
   );
 }
 
@@ -1223,5 +1225,399 @@ export async function sendReturnInInstance(
     5,
   );
   assertInputOk(res, '发送回车');
+}
+
+// ---------- 微信明文视频列表与关键帧查看（只读、零解密、零临时文件） ----------
+// 微信 Linux 4.1.x 的 /config/xwechat_files/<account>/msg/video/YYYY-MM/ 下 .mp4 与封面 .jpg 均为明文；
+// 不读取数据库也不暴露真实 wxid 目录名，仅以不透明 video_id（YYYY-MM/<stem> 或 <idx>/YYYY-MM/<stem>）标识。
+export const DEFAULT_VIDEO_LIST_LIMIT = 20;
+export const MAX_VIDEO_LIST_LIMIT = 100;
+export const MAX_VIDEO_FRAMES = 8;
+export const MIN_VIDEO_MAX_WIDTH = 320;
+export const MAX_VIDEO_MAX_WIDTH = 1920;
+export const DEFAULT_VIDEO_MAX_WIDTH = 1024;
+export const MAX_VIDEO_INSPECT_BYTES = 8 * 1024 * 1024; // 8 MiB 总图片返回上限（R3）
+export const VIDEO_EXEC_TIMEOUT_SEC = 10;
+
+const VIDEO_STDOUT_MAX_BYTES = 12 * 1024 * 1024; // base64 编码开销 ~1.33x，留足余量后按原始字节严控 8 MiB
+const VIDEO_STEM_RE = /^[0-9a-fA-F]{16,64}$/;
+const VIDEO_YM_RE = /^\d{4}-\d{2}$/;
+export const WECHAT_VIDEO_ID_RE = /^(?:([0-9]{1,2})\/)?(\d{4}-\d{2})\/([0-9a-fA-F]{16,64})$/;
+const JPEG_MAGIC = Buffer.from([0xff, 0xd8, 0xff]);
+
+export interface WechatVideoItem {
+  videoId: string;
+  status: 'downloaded' | 'thumbnail_only';
+  sizeBytes: number;
+  hasThumbnail: boolean;
+  modifiedAt: string;
+}
+
+export interface WechatVideoFrame {
+  timestampSec: number;
+  jpeg: Buffer;
+}
+
+export interface WechatVideoInspectOptions {
+  videoId?: string;
+  frames?: number;
+  maxWidth?: number;
+}
+
+export interface WechatVideoInspectResult {
+  videoId: string;
+  videoStatus: 'original' | 'thumbnail_only';
+  durationSec: number | null;
+  width: number | null;
+  height: number | null;
+  sizeBytes: number;
+  modifiedAt: string;
+  frames: WechatVideoFrame[];
+  totalImageBytes: number;
+  truncatedFrames: boolean;
+  durationMs: number;
+}
+
+export class VideoInspectError extends Error {
+  readonly code: 'invalid_video_id' | 'video_not_found' | 'video_image_too_large' | 'ffmpeg_missing' | 'video_extract_failed';
+
+  constructor(code: VideoInspectError['code'], message: string) {
+    super(message);
+    this.name = 'VideoInspectError';
+    this.code = code;
+  }
+}
+
+export function parseWechatVideoId(videoId: string): { accountIndex: number; ym: string; stem: string } {
+  const s = (videoId ?? '').trim();
+  const m = WECHAT_VIDEO_ID_RE.exec(s);
+  if (!m) {
+    throw new VideoInspectError(
+      'invalid_video_id',
+      'video_id 格式非法（应为 YYYY-MM/<hash> 或 <idx>/YYYY-MM/<hash>，禁止路径穿越）',
+    );
+  }
+  const accountIndex = m[1] !== undefined ? Number(m[1]) : 0;
+  return { accountIndex, ym: m[2], stem: m[3] };
+}
+
+export function parseWechatVideoList(raw: string, limit = DEFAULT_VIDEO_LIST_LIMIT): WechatVideoItem[] {
+  const capped = Math.max(1, Math.min(Math.floor(limit), MAX_VIDEO_LIST_LIMIT));
+  let accountCount = 1;
+  type Entry = {
+    acctIdx: number;
+    ym: string;
+    stem: string;
+    hasMp4: boolean;
+    mp4Size: number;
+    hasThumb: boolean;
+    maxMtime: number;
+  };
+  const map = new Map<string, Entry>();
+
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trimEnd();
+    if (!trimmed) continue;
+    const parts = trimmed.split('\t');
+    if (parts[0] === 'ACCOUNTS' && parts.length >= 2) {
+      const n = Number(parts[1]);
+      if (Number.isInteger(n) && n > 0) accountCount = n;
+      continue;
+    }
+    if (parts[0] !== 'FILE' || parts.length < 6) continue;
+    const acctIdx = Number(parts[1]);
+    const ym = parts[2];
+    const base = parts[3];
+    const size = Number(parts[4]) || 0;
+    const mtime = Number(parts[5]) || 0;
+    if (!Number.isInteger(acctIdx) || acctIdx < 0 || !VIDEO_YM_RE.test(ym) || size <= 0) continue;
+
+    let stem = '';
+    let kind: 'mp4' | 'thumb' | null = null;
+    if (base.endsWith('.mp4')) {
+      stem = base.slice(0, -4);
+      kind = 'mp4';
+    } else if (base.endsWith('_thumb.jpg')) {
+      stem = base.slice(0, -10);
+      kind = 'thumb';
+    } else if (base.endsWith('.jpg')) {
+      stem = base.slice(0, -4);
+      kind = 'thumb';
+    }
+    if (!kind || !VIDEO_STEM_RE.test(stem)) continue;
+
+    const key = `${acctIdx}/${ym}/${stem}`;
+    let entry = map.get(key);
+    if (!entry) {
+      entry = { acctIdx, ym, stem, hasMp4: false, mp4Size: 0, hasThumb: false, maxMtime: 0 };
+      map.set(key, entry);
+    }
+    if (kind === 'mp4') {
+      entry.hasMp4 = true;
+      entry.mp4Size = size;
+    } else {
+      entry.hasThumb = true;
+    }
+    if (mtime > entry.maxMtime) entry.maxMtime = mtime;
+  }
+
+  return Array.from(map.values())
+    .sort((a, b) => b.maxMtime - a.maxMtime || b.ym.localeCompare(a.ym) || a.stem.localeCompare(b.stem))
+    .slice(0, capped)
+    .map((e) => ({
+      videoId: accountCount > 1 ? `${e.acctIdx}/${e.ym}/${e.stem}` : `${e.ym}/${e.stem}`,
+      status: e.hasMp4 ? 'downloaded' : 'thumbnail_only',
+      sizeBytes: e.mp4Size,
+      hasThumbnail: e.hasThumb,
+      modifiedAt: e.maxMtime > 0 ? new Date(e.maxMtime * 1000).toISOString() : new Date(0).toISOString(),
+    }));
+}
+
+export function parseWechatVideoInspect(raw: string, videoId: string, durationMs: number): WechatVideoInspectResult {
+  let videoStatus: 'original' | 'thumbnail_only' | null = null;
+  let sizeBytes = 0;
+  let mtimeSec = 0;
+  let durationSec: number | null = null;
+  let width: number | null = null;
+  let height: number | null = null;
+  const frames: WechatVideoFrame[] = [];
+  let totalImageBytes = 0;
+  let truncatedFrames = false;
+
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trimEnd();
+    if (!trimmed) continue;
+    const parts = trimmed.split('\t');
+    if (parts[0] === 'META' && parts.length >= 4) {
+      videoStatus = parts[1] === 'original' ? 'original' : 'thumbnail_only';
+      sizeBytes = Number(parts[2]) || 0;
+      mtimeSec = Number(parts[3]) || 0;
+      const d = parts[4] ? Number(parts[4]) : NaN;
+      const w = parts[5] ? Number(parts[5]) : NaN;
+      const h = parts[6] ? Number(parts[6]) : NaN;
+      durationSec = Number.isFinite(d) && d > 0 ? Math.round(d * 100) / 100 : null;
+      width = Number.isInteger(w) && w > 0 ? w : null;
+      height = Number.isInteger(h) && h > 0 ? h : null;
+      continue;
+    }
+    if (parts[0] === 'FRAME' && parts.length >= 3) {
+      const ts = Number(parts[1]);
+      const b64 = parts[2].trim();
+      if (!b64) continue;
+      const buf = Buffer.from(b64, 'base64');
+      if (buf.length < 4 || !buf.subarray(0, 3).equals(JPEG_MAGIC)) continue;
+      if (totalImageBytes + buf.length > MAX_VIDEO_INSPECT_BYTES) {
+        if (frames.length === 0) {
+          throw new VideoInspectError(
+            'video_image_too_large',
+            `视频图像体积（${buf.length} 字节）超出上限（${MAX_VIDEO_INSPECT_BYTES} 字节）`,
+          );
+        }
+        truncatedFrames = true;
+        break;
+      }
+      frames.push({ timestampSec: Number.isFinite(ts) && ts >= 0 ? Math.round(ts * 1000) / 1000 : 0, jpeg: buf });
+      totalImageBytes += buf.length;
+    }
+  }
+
+  if (!videoStatus || frames.length === 0) {
+    throw new VideoInspectError('video_extract_failed', '未能从该视频提取到有效关键帧或封面');
+  }
+
+  return {
+    videoId,
+    videoStatus,
+    durationSec,
+    width,
+    height,
+    sizeBytes,
+    modifiedAt: mtimeSec > 0 ? new Date(mtimeSec * 1000).toISOString() : new Date(0).toISOString(),
+    frames,
+    totalImageBytes,
+    truncatedFrames,
+    durationMs,
+  };
+}
+
+export const WECHAT_LIST_VIDEOS_SCRIPT = [
+  'set -eu',
+  'export LC_ALL=C',
+  'ROOT="${WOC_XWECHAT_ROOT:-/config/xwechat_files}"',
+  '[ -d "$ROOT" ] || exit 0',
+  'acct_dirs=()',
+  'for d in "$ROOT"/*; do',
+  '  [ -d "$d/msg/video" ] || continue',
+  '  acct_dirs+=("$d/msg/video")',
+  'done',
+  'n_accts=${#acct_dirs[@]}',
+  '[ "$n_accts" -gt 0 ] || exit 0',
+  'printf "ACCOUNTS\\t%d\\n" "$n_accts"',
+  'idx=0',
+  'for vdir in "${acct_dirs[@]}"; do',
+  '  for ymdir in "$vdir"/[0-9][0-9][0-9][0-9]-[0-9][0-9]; do',
+  '    [ -d "$ymdir" ] || continue',
+  '    ym="${ymdir##*/}"',
+  '    for f in "$ymdir"/*; do',
+  '      [ -f "$f" ] || continue',
+  '      base="${f##*/}"',
+  '      case "$base" in',
+  '        *.mp4|*_thumb.jpg|*.jpg)',
+  '          if info=$(stat -c "%s %Y" "$f" 2>/dev/null); then :; else info=$(stat -f "%z %m" "$f" 2>/dev/null || echo "0 0"); fi',
+  '          set -- $info',
+  '          printf "FILE\\t%d\\t%s\\t%s\\t%s\\t%s\\n" "$idx" "$ym" "$base" "$1" "$2"',
+  '          ;;',
+  '      esac',
+  '    done',
+  '  done',
+  '  idx=$((idx + 1))',
+  'done',
+].join('\n');
+
+export const WECHAT_INSPECT_VIDEO_SCRIPT = [
+  'set -eu',
+  'export LC_ALL=C',
+  'acct_idx="$1"; ym="$2"; stem="$3"; req_frames="$4"; max_w="$5"',
+  'ROOT="${WOC_XWECHAT_ROOT:-/config/xwechat_files}"',
+  '[ -d "$ROOT" ] || { echo "video_not_found" >&2; exit 4; }',
+  'acct_dirs=()',
+  'for d in "$ROOT"/*; do',
+  '  [ -d "$d/msg/video" ] || continue',
+  '  acct_dirs+=("$d/msg/video")',
+  'done',
+  'if [ "$acct_idx" -ge "${#acct_dirs[@]}" ] 2>/dev/null; then echo "video_not_found" >&2; exit 4; fi',
+  'vdir="${acct_dirs[$acct_idx]}/${ym}"',
+  'mp4="${vdir}/${stem}.mp4"',
+  'thumb=""',
+  'if [ -f "${vdir}/${stem}.jpg" ] && [ -s "${vdir}/${stem}.jpg" ]; then thumb="${vdir}/${stem}.jpg";',
+  'elif [ -f "${vdir}/${stem}_thumb.jpg" ] && [ -s "${vdir}/${stem}_thumb.jpg" ]; then thumb="${vdir}/${stem}_thumb.jpg"; fi',
+  'stat_pair() {',
+  '  if info=$(stat -c "%s %Y" "$1" 2>/dev/null); then printf "%s" "$info";',
+  '  else stat -f "%z %m" "$1" 2>/dev/null || printf "0 0"; fi',
+  '}',
+  'emit_thumb() {',
+  '  [ -n "$thumb" ] || { echo "video_not_found" >&2; exit 4; }',
+  '  set -- $(stat_pair "$thumb")',
+  '  printf "META\\tthumbnail_only\\t%s\\t%s\\t\\t\\t\\n" "$1" "$2"',
+  `  b64="$(head -c ${MAX_VIDEO_INSPECT_BYTES + 1} "$thumb" | base64 | tr -d '\\n')"`,
+  '  printf "FRAME\\t0\\t%s\\n" "$b64"',
+  '}',
+  'if [ -f "$mp4" ] && [ -s "$mp4" ]; then',
+  '  command -v ffmpeg >/dev/null 2>&1 || { echo "实例镜像里没有 ffmpeg，请先升级实例" >&2; exit 127; }',
+  '  set -- $(stat_pair "$mp4")',
+  '  mp4_size="$1"; mp4_mtime="$2"',
+  '  probe="$(ffmpeg -hide_banner -i "$mp4" 2>&1 || true)"',
+  '  dur="$(printf "%s\\n" "$probe" | awk \'/Duration:/ { if (match($0, /Duration: [0-9]+:[0-9]+:[0-9.]+/)) { s=substr($0, RSTART+10, RLENGTH-10); split(s, a, ":"); printf "%.3f", a[1]*3600 + a[2]*60 + a[3]; exit } }\')"',
+  '  dims="$(printf "%s\\n" "$probe" | awk \'/Video:/ { if (match($0, /, [0-9]+x[0-9]+/)) { s=substr($0, RSTART+2, RLENGTH-2); split(s, a, "x"); print a[1], a[2]; exit } }\')"',
+  '  vw=""; vh=""',
+  '  if [ -n "$dims" ]; then set -- $dims; vw="$1"; vh="$2"; fi',
+  '  timestamps="$(awk -v dur="${dur:-0}" -v req="${req_frames:-0}" \'BEGIN {',
+  '    d = dur + 0; r = int(req + 0);',
+  '    if (r > 0) { cnt = r; if (cnt > 8) cnt = 8; }',
+  '    else if (d <= 5.0) cnt = 4;',
+  '    else if (d <= 15.0) cnt = 5;',
+  '    else cnt = 6;',
+  '    if (d <= 0.4 || cnt == 1) { printf "%.3f\\n", (d > 0 ? d * 0.1 : 0); exit; }',
+  '    st = d * 0.08; ed = d * 0.92; step = (ed - st) / (cnt - 1);',
+  '    for (i = 0; i < cnt; i++) printf "%.3f\\n", st + i * step;',
+  '  }\')"',
+  '  vf="scale=\'trunc(min(iw,${max_w})/2)*2\':-2"',
+  '  frame_ts=()',
+  '  frame_b64=()',
+  '  for ts in $timestamps; do',
+  '    b64="$(ffmpeg -hide_banner -loglevel error -ss "$ts" -i "$mp4" -frames:v 1 -vf "$vf" -q:v 4 -f image2pipe -vcodec mjpeg pipe:1 2>/dev/null | base64 | tr -d \'\\n\' || true)"',
+  '    if [ -n "$b64" ]; then',
+  '      frame_ts+=("$ts")',
+  '      frame_b64+=("$b64")',
+  '    fi',
+  '  done',
+  '  if [ "${#frame_b64[@]}" -gt 0 ]; then',
+  '    printf "META\\toriginal\\t%s\\t%s\\t%s\\t%s\\t%s\\n" "$mp4_size" "$mp4_mtime" "${dur:-}" "$vw" "$vh"',
+  '    i=0',
+  '    while [ "$i" -lt "${#frame_b64[@]}" ]; do',
+  '      printf "FRAME\\t%s\\t%s\\n" "${frame_ts[$i]}" "${frame_b64[$i]}"',
+  '      i=$((i + 1))',
+  '    done',
+  '    exit 0',
+  '  fi',
+  '  emit_thumb',
+  '  exit 0',
+  'fi',
+  'emit_thumb',
+].join('\n');
+
+// 列出微信实例内明文缓存的视频文件（只读，不启动容器，不暴露真实 wxid）。
+export async function listWechatVideos(inst: Instance, limit = DEFAULT_VIDEO_LIST_LIMIT): Promise<WechatVideoItem[]> {
+  assertWechatInstance(inst);
+  const res = await execInputScript(inst, WECHAT_LIST_VIDEOS_SCRIPT, [], 6);
+  if (res.exitCode !== 0) {
+    throw new Error((res.stderr || res.stdout || `读取视频列表失败，退出码 ${res.exitCode}`).trim().slice(0, 300));
+  }
+  return parseWechatVideoList(res.stdout, limit);
+}
+
+// 查看指定（或最新）微信视频的关键帧（单次 docker exec + ffmpeg 管道直出 JPEG，不落临时文件；未下载 .mp4 时回退高清封面）。
+export async function inspectWechatVideo(
+  inst: Instance,
+  opts: WechatVideoInspectOptions = {},
+): Promise<WechatVideoInspectResult> {
+  assertWechatInstance(inst);
+  const t0 = Date.now();
+
+  let targetVideoId = (opts.videoId ?? '').trim();
+  if (!targetVideoId) {
+    const latest = await listWechatVideos(inst, 1);
+    if (latest.length === 0) {
+      throw new VideoInspectError('video_not_found', '实例内暂无微信视频缓存');
+    }
+    targetVideoId = latest[0].videoId;
+  }
+
+  const { accountIndex, ym, stem } = parseWechatVideoId(targetVideoId);
+  const reqFrames =
+    opts.frames !== undefined
+      ? Math.max(1, Math.min(Math.floor(opts.frames), MAX_VIDEO_FRAMES))
+      : 0;
+  const maxWidth =
+    opts.maxWidth !== undefined
+      ? Math.max(MIN_VIDEO_MAX_WIDTH, Math.min(Math.floor(opts.maxWidth), MAX_VIDEO_MAX_WIDTH))
+      : DEFAULT_VIDEO_MAX_WIDTH;
+
+  let rawBuf: Buffer;
+  try {
+    rawBuf = await execCaptureBuffer(
+      inst,
+      [
+        'timeout',
+        '-k',
+        '1',
+        String(VIDEO_EXEC_TIMEOUT_SEC),
+        'bash',
+        '-c',
+        WECHAT_INSPECT_VIDEO_SCRIPT,
+        'woc-video',
+        String(accountIndex),
+        ym,
+        stem,
+        String(reqFrames),
+        String(maxWidth),
+      ],
+      'abc',
+      (VIDEO_EXEC_TIMEOUT_SEC + 3) * 1000,
+      VIDEO_STDOUT_MAX_BYTES,
+      '读取视频',
+    );
+  } catch (e: any) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (msg.includes('video_not_found')) {
+      throw new VideoInspectError('video_not_found', `未找到指定视频：${targetVideoId}`);
+    }
+    if (msg.includes('没有 ffmpeg') || msg.includes('退出码 127')) {
+      throw new VideoInspectError('ffmpeg_missing', '实例镜像里没有 ffmpeg，请先升级实例');
+    }
+    throw e;
+  }
+
+  return parseWechatVideoInspect(rawBuf.toString('utf8'), targetVideoId, Date.now() - t0);
 }
 

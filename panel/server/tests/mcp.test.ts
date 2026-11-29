@@ -27,6 +27,7 @@ import {
   MIN_HEADER_INK_PIXELS,
   parsePngDimensions,
   parseWechatWindowInfo,
+  VideoInspectError,
   type ClickOptions,
   type ScreenshotOptions,
   type ScrollOptions,
@@ -452,11 +453,11 @@ test('MCP end-to-end POST /mcp: initialize, tools/list, and all 7 read-only tool
     );
     assert.equal(init.result.serverInfo.name, 'woc-panel-mcp');
 
-    // 2. tools/list — exact 8 read-only tools
+    // 2. tools/list — exact 11 read-only tools
     const list = await rpc(2, 'tools/list');
     const names = list.result.tools.map((t: any) => t.name);
     assert.deepEqual(names, MCP_TOOLS.map((t) => t.name));
-    assert.equal(names.length, 8);
+    assert.equal(names.length, 11);
     for (const tool of list.result.tools) {
       assert.equal(tool.annotations?.readOnlyHint, true);
       assert.equal(tool.annotations?.destructiveHint, false);
@@ -711,7 +712,7 @@ test('real panel boot: /mcp enforces auth/host/origin/method and serves initiali
       body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }),
     });
     assert.equal(listRes.status, 200);
-    assert.equal(JSON.parse(listRes.body).result.tools.length, 8);
+    assert.equal(JSON.parse(listRes.body).result.tools.length, 11);
 
     // woc_health against the stand-in Docker: ping answers, no instances registered
     const healthRes = await rawHttp(`${url}/mcp`, {
@@ -929,7 +930,7 @@ test('write tools gate: MCP_ALLOW_WRITE unset/0 exposes only 7 read-only tools a
   };
   try {
     const list = await rpc(1, 'tools/list');
-    assert.equal(list.result.tools.length, 8);
+    assert.equal(list.result.tools.length, 11);
     for (const writeTool of MCP_WRITE_TOOLS) {
       const res = await rpc(2, 'tools/call', { name: writeTool.name, arguments: {} });
       assert.equal(res.result.isError, true);
@@ -1013,9 +1014,9 @@ test('MCP_ALLOW_WRITE=1: 13 tools with exact annotations, click/scroll, draft->c
   };
 
   try {
-    // 1. tools/list returns exact 15 tools (8 read-only + woc_session_header + 6 write) with expected annotations
+    // 1. tools/list returns exact 18 tools (11 read-only + woc_session_header + 6 write) with expected annotations
     const list = await rpc(1, 'tools/list');
-    assert.equal(list.result.tools.length, 15);
+    assert.equal(list.result.tools.length, 18);
     const byName = new Map<string, any>(list.result.tools.map((t: any) => [t.name, t]));
     assert.equal(byName.get('woc_session_header').annotations.readOnlyHint, true);
     assert.equal(byName.get('woc_session_header').annotations.destructiveHint, false);
@@ -1863,7 +1864,7 @@ test('real panel boot: MCP_ALLOW_WRITE=1 exposes 14 tools including woc_session_
     assert.equal(listRes.status, 200);
     assert.equal(listRes.headers['cache-control'], 'no-store, max-age=0');
     const tools = JSON.parse(listRes.body).result.tools;
-    assert.equal(tools.length, 15);
+    assert.equal(tools.length, 18);
     const confirmTool = tools.find((t: any) => t.name === 'woc_confirm_send');
     const discardTool = tools.find((t: any) => t.name === 'woc_discard_draft');
     const draftImageTool = tools.find((t: any) => t.name === 'woc_draft_image');
@@ -2119,6 +2120,183 @@ test('woc_read_clipboard_image: returns full PNG image, handles stopped instance
     empty = true;
     const noImg = await call(3, RUNNING_INST.id);
     assert.equal(JSON.parse(noImg.result.content[0].text).error, 'no_clipboard_image');
+  } finally {
+    await srv.close();
+  }
+});
+
+test('woc_read_clipboard_text: returns UTF-8 text with truncation metadata, handles stopped/empty, never logs content', async () => {
+  const secretText = 'CONFIDENTIAL_CLIPBOARD_MESSAGE_你好_😀';
+  const logs: string[] = [];
+  let mode: 'ok' | 'truncated' | 'empty' = 'ok';
+  const srv = await buildMockMcpServer({
+    readClipboardText: async () => {
+      if (mode === 'empty') throw new Error('应用剪贴板里没有文本：请先在应用里复制文字');
+      return {
+        text: secretText,
+        bytes: Buffer.byteLength(secretText, 'utf8'),
+        truncated: mode === 'truncated',
+        maxBytes: 64 * 1024,
+      };
+    },
+    log: (line) => logs.push(line),
+  });
+  const call = async (id: number, instance_id: string) => {
+    const res = await rawHttp(`${srv.url}/mcp`, {
+      method: 'POST',
+      headers: MCP_HEADERS,
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name: 'woc_read_clipboard_text', arguments: { instance_id } } }),
+    });
+    assert.equal(res.status, 200);
+    return JSON.parse(res.body);
+  };
+  try {
+    const ok = await call(1, RUNNING_INST.id);
+    const meta = JSON.parse(ok.result.content[0].text);
+    assert.equal(meta.ok, true);
+    assert.equal(meta.text, secretText);
+    assert.equal(meta.truncated, false);
+    assert.equal(meta.max_bytes, 64 * 1024);
+
+    mode = 'truncated';
+    const tr = JSON.parse((await call(2, RUNNING_INST.id)).result.content[0].text);
+    assert.equal(tr.ok, true);
+    assert.equal(tr.truncated, true);
+
+    const stopped = JSON.parse((await call(3, STOPPED_INST.id)).result.content[0].text);
+    assert.equal(stopped.error, 'instance_stopped');
+
+    mode = 'empty';
+    const empty = JSON.parse((await call(4, RUNNING_INST.id)).result.content[0].text);
+    assert.equal(empty.error, 'no_clipboard_text');
+
+    assert.ok(logs.every((l) => !l.includes(secretText)));
+  } finally {
+    await srv.close();
+  }
+});
+
+test('woc_list_videos and woc_inspect_video: keyframes, thumbnail fallback, WeChat-only gate, validation, privacy', async () => {
+  const chromeInst: Instance = { ...RUNNING_INST, id: 'c1c2c3c4c5', name: 'Browser', appType: 'chromium' };
+  const fakeJpg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46]);
+  const logs: string[] = [];
+  let mode: 'original' | 'thumb' | 'not_found' | 'invalid' = 'original';
+
+  const srv = await buildMockMcpServer({
+    listInstances: () => [RUNNING_INST, STOPPED_INST, chromeInst],
+    findInstance: (id) => [RUNNING_INST, STOPPED_INST, chromeInst].find((i) => i.id === id),
+    instanceRuntime: async (inst) => (inst.id === STOPPED_INST.id ? 'stopped' : 'running'),
+    listWechatVideos: async (_inst, limit) => [
+      {
+        videoId: '2026-11/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        status: 'downloaded',
+        sizeBytes: 123456,
+        hasThumbnail: true,
+        modifiedAt: '2026-11-01T12:00:00.000Z',
+      },
+    ].slice(0, limit ?? 20),
+    inspectWechatVideo: async (_inst, opts) => {
+      if (mode === 'not_found') throw new VideoInspectError('video_not_found', '未找到指定视频');
+      if (mode === 'invalid') throw new VideoInspectError('invalid_video_id', 'video_id 格式非法');
+      if (mode === 'thumb') {
+        return {
+          videoId: opts?.videoId ?? '2026-11/bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb',
+          videoStatus: 'thumbnail_only',
+          durationSec: null,
+          width: null,
+          height: null,
+          sizeBytes: fakeJpg.length,
+          modifiedAt: '2026-11-01T12:00:00.000Z',
+          frames: [{ timestampSec: 0, jpeg: fakeJpg }],
+          totalImageBytes: fakeJpg.length,
+          truncatedFrames: false,
+          durationMs: 12,
+        };
+      }
+      return {
+        videoId: opts?.videoId ?? '2026-11/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+        videoStatus: 'original',
+        durationSec: 7.5,
+        width: 720,
+        height: 1280,
+        sizeBytes: 123456,
+        modifiedAt: '2026-11-01T12:00:00.000Z',
+        frames: [
+          { timestampSec: 0.6, jpeg: fakeJpg },
+          { timestampSec: 3.75, jpeg: fakeJpg },
+          { timestampSec: 6.9, jpeg: fakeJpg },
+        ],
+        totalImageBytes: fakeJpg.length * 3,
+        truncatedFrames: false,
+        durationMs: 85,
+      };
+    },
+    log: (line) => logs.push(line),
+  });
+
+  const call = async (id: number, name: string, args: Record<string, unknown>) => {
+    const res = await rawHttp(`${srv.url}/mcp`, {
+      method: 'POST',
+      headers: MCP_HEADERS,
+      body: JSON.stringify({ jsonrpc: '2.0', id, method: 'tools/call', params: { name, arguments: args } }),
+    });
+    assert.equal(res.status, 200);
+    return JSON.parse(res.body);
+  };
+
+  try {
+    // 1. woc_list_videos on WeChat running instance
+    const listed = JSON.parse((await call(1, 'woc_list_videos', { instance_id: RUNNING_INST.id, limit: 5 })).result.content[0].text);
+    assert.equal(listed.ok, true);
+    assert.equal(listed.count, 1);
+    assert.equal(listed.videos[0].video_id, '2026-11/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa');
+    assert.equal(listed.videos[0].status, 'downloaded');
+
+    // 2. Non-WeChat instance rejected with unsupported_app
+    const listChrome = JSON.parse((await call(2, 'woc_list_videos', { instance_id: chromeInst.id })).result.content[0].text);
+    assert.equal(listChrome.error, 'unsupported_app');
+    const inspChrome = JSON.parse((await call(3, 'woc_inspect_video', { instance_id: chromeInst.id })).result.content[0].text);
+    assert.equal(inspChrome.error, 'unsupported_app');
+
+    // 3. Stopped instance rejected cleanly
+    const listStopped = JSON.parse((await call(4, 'woc_list_videos', { instance_id: STOPPED_INST.id })).result.content[0].text);
+    assert.equal(listStopped.error, 'instance_stopped');
+
+    // 4. woc_inspect_video original returns 3 JPEG image blocks + metadata text block
+    const inspOk = await call(5, 'woc_inspect_video', { instance_id: RUNNING_INST.id, frames: 3, max_width: 720 });
+    assert.equal(inspOk.result.content.length, 4);
+    assert.equal(inspOk.result.content[0].type, 'image');
+    assert.equal(inspOk.result.content[0].mimeType, 'image/jpeg');
+    assert.equal(inspOk.result.content[0].data, fakeJpg.toString('base64'));
+    const inspMeta = JSON.parse(inspOk.result.content[3].text);
+    assert.equal(inspMeta.ok, true);
+    assert.equal(inspMeta.video_status, 'original');
+    assert.equal(inspMeta.frames_returned, 3);
+    assert.deepEqual(inspMeta.frame_timestamps_sec, [0.6, 3.75, 6.9]);
+
+    // 5. Thumbnail-only fallback includes hint
+    mode = 'thumb';
+    const inspThumb = await call(6, 'woc_inspect_video', { instance_id: RUNNING_INST.id });
+    assert.equal(inspThumb.result.content.length, 2);
+    const thumbMeta = JSON.parse(inspThumb.result.content[1].text);
+    assert.equal(thumbMeta.video_status, 'thumbnail_only');
+    assert.match(thumbMeta.hint, /Play the video/);
+
+    // 6. video_not_found & invalid_video_id & out-of-range frames
+    mode = 'not_found';
+    const notFound = await call(7, 'woc_inspect_video', { instance_id: RUNNING_INST.id });
+    assert.equal(JSON.parse(notFound.result.content[0].text).error, 'video_not_found');
+    assert.notEqual(notFound.result.isError, true);
+
+    mode = 'invalid';
+    const badId = await call(8, 'woc_inspect_video', { instance_id: RUNNING_INST.id, video_id: '../bad' });
+    assert.equal(badId.result.isError, true);
+    assert.equal(JSON.parse(badId.result.content[0].text).error, 'invalid_video_id');
+
+    const badFrames = await call(9, 'woc_inspect_video', { instance_id: RUNNING_INST.id, frames: 99 });
+    assert.equal(badFrames.result.isError, true);
+
+    assert.ok(logs.every((l) => !l.includes(fakeJpg.toString('base64'))));
   } finally {
     await srv.close();
   }

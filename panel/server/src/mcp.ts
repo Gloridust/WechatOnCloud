@@ -6,16 +6,23 @@ import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import { isAllowedHost } from './host-guard.js';
 import { instanceAppType, publicInstance, type Instance } from './store.js';
-import type { RuntimeState, TransferFile, WechatStatus } from './docker.js';
+import type { ClipboardTextResult, RuntimeState, TransferFile, WechatStatus } from './docker.js';
 import {
   compareSessionFingerprints,
   countHeaderInkPixels,
   DEFAULT_EDITOR_MAX_DIFF_PIXELS,
+  DEFAULT_VIDEO_LIST_LIMIT,
+  DEFAULT_VIDEO_MAX_WIDTH,
   DisplaySizeMismatchError,
   encodeGrayPng,
   InputCommandError,
   isInSendButtonZone,
+  MAX_VIDEO_FRAMES,
+  MAX_VIDEO_LIST_LIMIT,
+  MAX_VIDEO_MAX_WIDTH,
   MIN_HEADER_INK_PIXELS,
+  MIN_VIDEO_MAX_WIDTH,
+  VideoInspectError,
   type ClickOptions,
   type EditorCheckMetrics,
   type FingerprintComparison,
@@ -27,6 +34,9 @@ import {
   type ScrollDirection,
   type ScrollOptions,
   type SessionFingerprint,
+  type WechatVideoInspectOptions,
+  type WechatVideoInspectResult,
+  type WechatVideoItem,
   type WechatWindowInfo,
 } from './mcp-desktop.js';
 import { DIAG_RANGES, filterSince, rangeToMs } from './logs.js';
@@ -124,6 +134,9 @@ export interface McpDeps {
   wechatWindowInfo: (inst: Instance) => Promise<WechatWindowInfo>;
   captureInstanceScreenshot: (inst: Instance, opts?: ScreenshotOptions) => Promise<ScreenshotResult>;
   readClipboardImage?: (inst: Instance) => Promise<Buffer>;
+  readClipboardText?: (inst: Instance) => Promise<ClipboardTextResult>;
+  listWechatVideos?: (inst: Instance, limit?: number) => Promise<WechatVideoItem[]>;
+  inspectWechatVideo?: (inst: Instance, opts?: WechatVideoInspectOptions) => Promise<WechatVideoInspectResult>;
   clickInInstance?: (inst: Instance, opts: ClickOptions) => Promise<{ displayWidth: number; displayHeight: number }>;
   scrollInInstance?: (inst: Instance, opts: ScrollOptions) => Promise<{ displayWidth: number; displayHeight: number }>;
   // Focuses the WeChat chat input, clears it and pastes text. Never presses Return.
@@ -335,6 +348,79 @@ export const MCP_TOOLS: Tool[] = [
         instance_id: {
           type: 'string',
           description: 'Instance ID (from woc_list_instances).',
+        },
+      },
+      required: ['instance_id'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'woc_read_clipboard_text',
+    description:
+      'Read the plain UTF-8 text currently in a running instance X11 clipboard (e.g. after selecting and copying a message, link, or long text in the app). Read-only, never starts stopped containers, capped at 64 KiB (truncates cleanly at a UTF-8 boundary with truncated=true when longer).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: {
+          type: 'string',
+          description: 'Instance ID (from woc_list_instances).',
+        },
+      },
+      required: ['instance_id'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'woc_list_videos',
+    description:
+      'WeChat instances only. List recently cached unencrypted WeChat videos (.mp4 and cover thumbnails) sorted by modification time descending, without reading any encrypted database or exposing account wxid paths. Returns opaque video_id identifiers for use with woc_inspect_video.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: {
+          type: 'string',
+          description: 'WeChat instance ID (from woc_list_instances).',
+        },
+        limit: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_VIDEO_LIST_LIMIT,
+          description: `Maximum number of videos to return (default ${DEFAULT_VIDEO_LIST_LIMIT}, max ${MAX_VIDEO_LIST_LIMIT}).`,
+        },
+      },
+      required: ['instance_id'],
+      additionalProperties: false,
+    },
+    annotations: READ_ONLY_ANNOTATIONS,
+  },
+  {
+    name: 'woc_inspect_video',
+    description:
+      'WeChat instances only. Extract evenly spaced JPEG keyframes from an unencrypted cached WeChat .mp4 video using in-container ffmpeg (in-memory only, no temp files, no DB decryption, max 8 MiB total). Omit video_id to inspect the most recently received or played video. Automatically falls back to the cover thumbnail (video_status="thumbnail_only") if the .mp4 has not been downloaded yet.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        instance_id: {
+          type: 'string',
+          description: 'WeChat instance ID (from woc_list_instances).',
+        },
+        video_id: {
+          type: 'string',
+          description: 'Optional opaque video_id from woc_list_videos (omit to inspect the latest video by modification time).',
+        },
+        frames: {
+          type: 'integer',
+          minimum: 1,
+          maximum: MAX_VIDEO_FRAMES,
+          description: `Optional number of evenly spaced keyframes to extract (1-${MAX_VIDEO_FRAMES}; omit for automatic 4/5/6 based on duration).`,
+        },
+        max_width: {
+          type: 'integer',
+          minimum: MIN_VIDEO_MAX_WIDTH,
+          maximum: MAX_VIDEO_MAX_WIDTH,
+          description: `Max width in pixels for each extracted JPEG frame (default ${DEFAULT_VIDEO_MAX_WIDTH}, range ${MIN_VIDEO_MAX_WIDTH}-${MAX_VIDEO_MAX_WIDTH}).`,
         },
       },
       required: ['instance_id'],
@@ -1362,6 +1448,214 @@ function createToolRunner(deps: McpDeps, state: McpRuntimeState) {
                   width,
                   height,
                   bytes: png.length,
+                }),
+              },
+            ],
+          };
+        }
+
+        case 'woc_read_clipboard_text': {
+          const id = requireInstanceId(args);
+          logInstanceId = id;
+          const inst = deps.findInstance(id);
+          if (!inst) {
+            log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=not_found`);
+            return jsonTextResult({ ok: false, error: 'instance_not_found', instance_id: id }, true);
+          }
+          const runtime = await deps.instanceRuntime(inst);
+          if (runtime !== 'running') {
+            log(`[mcp] tool=${toolName} instanceId=${id} runtime=${runtime} durationMs=${state.now() - t0} ok=false reason=instance_stopped`);
+            return jsonTextResult({
+              ok: false,
+              error: 'instance_stopped',
+              instance_id: inst.id,
+              runtime,
+              message: 'Instance is not running; cannot read clipboard text without starting the container.',
+            });
+          }
+          if (!deps.readClipboardText) {
+            throw new Error('clipboard text reader not configured');
+          }
+          let clip: ClipboardTextResult;
+          try {
+            clip = await deps.readClipboardText(inst);
+          } catch (e: any) {
+            const msg = e instanceof Error ? e.message : String(e);
+            if (/没有.*文本/.test(msg)) {
+              log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=no_clipboard_text`);
+              return jsonTextResult({
+                ok: false,
+                error: 'no_clipboard_text',
+                instance_id: inst.id,
+                message: 'No text is currently in the instance clipboard; copy text inside the app first.',
+              });
+            }
+            throw e;
+          }
+          log(`[mcp] tool=${toolName} instanceId=${id} bytes=${clip.bytes} truncated=${clip.truncated} durationMs=${state.now() - t0} ok=true`);
+          return jsonTextResult({
+            ok: true,
+            instance_id: inst.id,
+            text: clip.text,
+            bytes: clip.bytes,
+            truncated: clip.truncated,
+            max_bytes: clip.maxBytes,
+          });
+        }
+
+        case 'woc_list_videos': {
+          const id = requireInstanceId(args);
+          logInstanceId = id;
+          let limit = DEFAULT_VIDEO_LIST_LIMIT;
+          if (args.limit !== undefined) {
+            if (typeof args.limit !== 'number' || !Number.isInteger(args.limit) || args.limit < 1 || args.limit > MAX_VIDEO_LIST_LIMIT) {
+              throw new Error(`invalid_argument: limit must be an integer between 1 and ${MAX_VIDEO_LIST_LIMIT}`);
+            }
+            limit = args.limit;
+          }
+          const inst = deps.findInstance(id);
+          if (!inst) {
+            log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=not_found`);
+            return jsonTextResult({ ok: false, error: 'instance_not_found', instance_id: id }, true);
+          }
+          const unsupported = unsupportedApp(toolName, inst, t0, false);
+          if (unsupported) return unsupported;
+          const runtime = await deps.instanceRuntime(inst);
+          if (runtime !== 'running') {
+            log(`[mcp] tool=${toolName} instanceId=${id} runtime=${runtime} durationMs=${state.now() - t0} ok=false reason=instance_stopped`);
+            return jsonTextResult({
+              ok: false,
+              error: 'instance_stopped',
+              instance_id: inst.id,
+              runtime,
+              message: 'Instance is not running; cannot list videos without starting the container.',
+            });
+          }
+          if (!deps.listWechatVideos) {
+            throw new Error('video listing not configured');
+          }
+          const items = await deps.listWechatVideos(inst, limit);
+          log(`[mcp] tool=${toolName} instanceId=${id} count=${items.length} durationMs=${state.now() - t0} ok=true`);
+          return jsonTextResult({
+            ok: true,
+            instance_id: inst.id,
+            count: items.length,
+            limit,
+            videos: items.map((v) => ({
+              video_id: v.videoId,
+              status: v.status,
+              size_bytes: v.sizeBytes,
+              has_thumbnail: v.hasThumbnail,
+              modified_at: v.modifiedAt,
+            })),
+          });
+        }
+
+        case 'woc_inspect_video': {
+          const id = requireInstanceId(args);
+          logInstanceId = id;
+          let videoId: string | undefined;
+          if (args.video_id !== undefined) {
+            if (typeof args.video_id !== 'string') {
+              throw new Error('invalid_argument: video_id must be a string');
+            }
+            const trimmed = args.video_id.trim();
+            if (trimmed) videoId = trimmed;
+          }
+          let frames: number | undefined;
+          if (args.frames !== undefined) {
+            if (typeof args.frames !== 'number' || !Number.isInteger(args.frames) || args.frames < 1 || args.frames > MAX_VIDEO_FRAMES) {
+              throw new Error(`invalid_argument: frames must be an integer between 1 and ${MAX_VIDEO_FRAMES}`);
+            }
+            frames = args.frames;
+          }
+          let maxWidth: number | undefined;
+          if (args.max_width !== undefined) {
+            if (
+              typeof args.max_width !== 'number' ||
+              !Number.isInteger(args.max_width) ||
+              args.max_width < MIN_VIDEO_MAX_WIDTH ||
+              args.max_width > MAX_VIDEO_MAX_WIDTH
+            ) {
+              throw new Error(
+                `invalid_argument: max_width must be an integer between ${MIN_VIDEO_MAX_WIDTH} and ${MAX_VIDEO_MAX_WIDTH}`,
+              );
+            }
+            maxWidth = args.max_width;
+          }
+          const inst = deps.findInstance(id);
+          if (!inst) {
+            log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=not_found`);
+            return jsonTextResult({ ok: false, error: 'instance_not_found', instance_id: id }, true);
+          }
+          const unsupported = unsupportedApp(toolName, inst, t0, false);
+          if (unsupported) return unsupported;
+          const runtime = await deps.instanceRuntime(inst);
+          if (runtime !== 'running') {
+            log(`[mcp] tool=${toolName} instanceId=${id} runtime=${runtime} durationMs=${state.now() - t0} ok=false reason=instance_stopped`);
+            return jsonTextResult({
+              ok: false,
+              error: 'instance_stopped',
+              instance_id: inst.id,
+              runtime,
+              message: 'Instance is not running; cannot inspect video without starting the container.',
+            });
+          }
+          if (!deps.inspectWechatVideo) {
+            throw new Error('video inspection not configured');
+          }
+          let res: WechatVideoInspectResult;
+          try {
+            res = await deps.inspectWechatVideo(inst, { videoId, frames, maxWidth });
+          } catch (e: any) {
+            if (e instanceof VideoInspectError) {
+              log(`[mcp] tool=${toolName} instanceId=${id} durationMs=${state.now() - t0} ok=false reason=${e.code}`);
+              const isHardErr = e.code === 'invalid_video_id' || e.code === 'ffmpeg_missing' || e.code === 'video_extract_failed';
+              return jsonTextResult(
+                {
+                  ok: false,
+                  error: e.code,
+                  instance_id: inst.id,
+                  ...(videoId ? { video_id: videoId } : {}),
+                  message: e.message,
+                },
+                isHardErr,
+              );
+            }
+            throw e;
+          }
+          log(
+            `[mcp] tool=${toolName} instanceId=${id} status=${res.videoStatus} frames=${res.frames.length} bytes=${res.totalImageBytes} durationMs=${state.now() - t0} ok=true`,
+          );
+          return {
+            content: [
+              ...res.frames.map((f) => ({
+                type: 'image' as const,
+                data: f.jpeg.toString('base64'),
+                mimeType: 'image/jpeg',
+              })),
+              {
+                type: 'text' as const,
+                text: JSON.stringify({
+                  ok: true,
+                  instance_id: inst.id,
+                  video_id: res.videoId,
+                  video_status: res.videoStatus,
+                  duration_sec: res.durationSec,
+                  width: res.width,
+                  height: res.height,
+                  size_bytes: res.sizeBytes,
+                  modified_at: res.modifiedAt,
+                  frames_returned: res.frames.length,
+                  frame_timestamps_sec: res.videoStatus === 'original' ? res.frames.map((f) => f.timestampSec) : [],
+                  total_image_bytes: res.totalImageBytes,
+                  truncated_frames: res.truncatedFrames,
+                  duration_ms: res.durationMs,
+                  ...(res.videoStatus === 'thumbnail_only'
+                    ? {
+                        hint: 'Full .mp4 is not yet downloaded in WeChat. Play the video in WeChat first, then retry woc_inspect_video.',
+                      }
+                    : {}),
                 }),
               },
             ],

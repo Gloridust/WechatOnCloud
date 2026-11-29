@@ -2387,6 +2387,64 @@ export async function readClipboardImage(inst: Instance): Promise<Buffer> {
   });
 }
 
+// 截断 UTF-8 字节串到 maxBytes 以内，确保不在多字节字符中间切断。
+export const CLIPBOARD_TEXT_MAX_BYTES = 64 * 1024;
+export interface ClipboardTextResult {
+  text: string;
+  bytes: number;
+  truncated: boolean;
+  maxBytes: number;
+}
+
+export function truncateUtf8Buffer(buf: Buffer, maxBytes: number): { text: string; bytes: number; truncated: boolean } {
+  if (buf.length <= maxBytes) {
+    return { text: buf.toString('utf8'), bytes: buf.length, truncated: false };
+  }
+  let end = maxBytes;
+  // 若切点落在 UTF-8 续字节（10xxxxxx）或多字节起始字节中间，回退到该字符之前。
+  let lead = end - 1;
+  while (lead >= 0 && end - lead <= 4 && (buf[lead] & 0xc0) === 0x80) {
+    lead--;
+  }
+  if (lead >= 0 && end - lead <= 4) {
+    const b = buf[lead];
+    let seqLen = 1;
+    if ((b & 0xe0) === 0xc0) seqLen = 2;
+    else if ((b & 0xf0) === 0xe0) seqLen = 3;
+    else if ((b & 0xf8) === 0xf0) seqLen = 4;
+    if (lead + seqLen > end) {
+      end = lead;
+    }
+  }
+  const sliced = buf.subarray(0, end);
+  return { text: sliced.toString('utf8'), bytes: sliced.length, truncated: true };
+}
+
+// 读取运行中实例 X11 剪贴板里的纯文本（只读、不按键、最多 64 KiB，超长在 UTF-8 边界截断）。
+// 打字借用的剪贴板若还没归还，先归还再读，避免读到刚打的字。
+export async function readClipboardText(inst: Instance): Promise<ClipboardTextResult> {
+  return withClipLock(inst.id, async () => {
+    if (cancelClipRestore(inst.id)) await restoreClipboard(inst);
+    const cmd = [
+      ...X_PRELUDE,
+      'targets="$(timeout 1 xclip -o -selection clipboard -t TARGETS 2>/dev/null || true)"',
+      'target=""',
+      'for t in UTF8_STRING "text/plain;charset=utf-8" text/plain STRING; do',
+      '  if printf "%s\\n" "$targets" | grep -qxF "$t"; then target="$t"; break; fi',
+      'done',
+      '[ -n "$target" ] || { echo "应用剪贴板里没有文本：请先在应用里复制文字" >&2; exit 3; }',
+      `timeout 5 xclip -o -selection clipboard -t "$target" 2>/dev/null | head -c ${CLIPBOARD_TEXT_MAX_BYTES + 1} | base64 | tr -d '\\n'`,
+    ].join('\n');
+    const b64 = (await execCapture(inst, ['bash', '-c', cmd])).trim();
+    const raw = Buffer.from(b64, 'base64');
+    if (raw.length === 0) {
+      throw new Error('应用剪贴板里没有文本：请先在应用里复制文字');
+    }
+    const { text, bytes, truncated } = truncateUtf8Buffer(raw, CLIPBOARD_TEXT_MAX_BYTES);
+    return { text, bytes, truncated, maxBytes: CLIPBOARD_TEXT_MAX_BYTES };
+  });
+}
+
 // 通过 xdotool 在实例容器内模拟一次按键（如 Return / BackSpace）。
 // 用于「无感输入」模式：中文经 xclip 转发期间，把被截下的回车/退格按序送出，保证顺序、避免抢跑。
 // key 为 xdotool keysym 名，可带至多 3 个修饰键前缀（如 ctrl+v、ctrl+shift+Tab）；

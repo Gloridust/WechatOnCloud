@@ -43,6 +43,9 @@
 | `woc_window_info` | 桌面分辨率、微信主窗口的位置和大小 |
 | `woc_screenshot` | 桌面截图（PNG，可裁剪 / 缩放） |
 | `woc_read_clipboard_image` | 读取实例剪贴板里的原图 PNG（在应用里右键复制图片后取回原图，上限 8 MiB） |
+| `woc_read_clipboard_text` | 读取实例剪贴板里的纯 UTF-8 文本（在应用里复制消息/长文后取回，上限 64 KiB，超长按 UTF-8 边界截断并标记 `truncated`） |
+| `woc_list_videos` | 仅微信实例：列出明文缓存的视频（`.mp4` 与封面 `.jpg`），按修改时间倒序返回不透明 `video_id`（不读数据库、不暴露 `wxid`） |
+| `woc_inspect_video` | 仅微信实例：用实例自带 `ffmpeg` 内存管道提取指定（或最新）缓存视频的均匀关键帧 JPEG（默认 4~6 帧、上限 8 帧、总返回上限 8 MiB、不落临时文件）；`.mp4` 未下载时自动回退封面图 |
 
 这些工具不会启动已停止的实例；实例没在运行时返回 `instance_stopped`。
 
