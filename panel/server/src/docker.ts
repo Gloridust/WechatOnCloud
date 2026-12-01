@@ -85,10 +85,32 @@ const ENABLE_GPU = process.env.WOC_ENABLE_GPU === '1';
 // 该文件不存在（普通 Docker 网络只是在容器内关 IPv6，文件仍在、[::] 仍可绑定，不受影响）。也可用 WOC_DISABLE_IPV6 强制。
 const NO_IPV6 = /^(1|true|yes)$/i.test(process.env.WOC_DISABLE_IPV6 || '') || !existsSync('/proc/net/if_inet6');
 
-// 可选：给每个实例容器设内存上限（GiB），作为 Xvnc 等异常增长时的兜底，避免拖垮宿主。
-// 默认 0 = 不限制（保持原行为）。命中上限时容器内 OOM 杀进程、由 s6 自动重启 VNC。
-const INSTANCE_MEM_GB = Number(process.env.WOC_INSTANCE_MEM_GB) || 0;
-const INSTANCE_MEM = INSTANCE_MEM_GB > 0 ? Math.floor(INSTANCE_MEM_GB * 1024 * 1024 * 1024) : 0;
+// 可选：给每个实例容器设内存上限（GiB）与额外 swap 额度（GiB），作为 Xvnc 等异常增长时的兜底，避免拖垮宿主。
+// 默认 0 = 不限制内存（保持原行为）；当设置 WOC_INSTANCE_MEM_GB > 0 时，WOC_INSTANCE_MEM_SWAP_GB 默认 0（禁用 swap），
+// 若宿主开启 ZRAM，可设 WOC_INSTANCE_MEM_SWAP_GB=1~1.5 让冷页换入 ZRAM，Docker API 的 MemorySwap 为 RAM + Swap 总量。
+const GiB = 1024 * 1024 * 1024;
+
+function parseNonNegativeGiB(raw: string | undefined): number {
+  const n = Number(raw);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+}
+
+export interface InstanceMemoryLimits {
+  instanceMemGB: number;
+  instanceMemSwapGB: number;
+  memory: number;
+  swap: number;
+  memorySwap: number;
+}
+
+export function resolveInstanceMemoryLimits(env: NodeJS.ProcessEnv = process.env): InstanceMemoryLimits {
+  const instanceMemGB = parseNonNegativeGiB(env.WOC_INSTANCE_MEM_GB);
+  const instanceMemSwapGB = parseNonNegativeGiB(env.WOC_INSTANCE_MEM_SWAP_GB);
+  const memory = instanceMemGB > 0 ? Math.floor(instanceMemGB * GiB) : 0;
+  const swap = instanceMemSwapGB > 0 ? Math.floor(instanceMemSwapGB * GiB) : 0;
+  const memorySwap = memory > 0 ? memory + swap : 0;
+  return { instanceMemGB, instanceMemSwapGB, memory, swap, memorySwap };
+}
 
 // 设备伪装：把 /etc/os-release 伪装成 deepin（微信官方支持的发行版，且 Deepin 本就基于 Debian，
 // 与本镜像的 Debian 用户态一致，不会自相矛盾）。默认开启；设 WOC_SPOOF_OS=0 关闭恢复 Debian。
@@ -846,9 +868,10 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
     // 无限吃掉（群晖用户反馈"一下子 1TB 没了"的元凶之一）。每实例封顶 20MB×2。
     LogConfig: { Type: 'json-file', Config: { 'max-size': '20m', 'max-file': '2' } },
   };
-  if (INSTANCE_MEM > 0) {
-    hostConfig.Memory = INSTANCE_MEM;
-    hostConfig.MemorySwap = INSTANCE_MEM; // 禁止 swap 膨胀：限制即为硬上限
+  const { memory, memorySwap } = resolveInstanceMemoryLimits();
+  if (memory > 0) {
+    hostConfig.Memory = memory;
+    hostConfig.MemorySwap = memorySwap; // Docker API MemorySwap = RAM + Swap 总量；swap=0 时保持禁止 swap 膨胀
   }
   if (vids.length) {
     hostConfig.Devices = vids.map((d) => ({ PathOnHost: d, PathInContainer: d, CgroupPermissions: 'rwm' }));
@@ -1818,8 +1841,10 @@ export async function buildDiagnostics(instances: Instance[], sinceMs: number, m
   }
   // 面板侧实例资源配置（排查内存：默认不设 docker 硬上限时，单实例涨太大会被宿主内核 OOM-killer 杀，
   // 在小内存 Ubuntu server 上尤其常见，表现为黑屏/502/反复重启）。
+  const memCfg = resolveInstanceMemoryLimits();
   sys += `\n面板实例配置: SHM=${(SHM_SIZE / 1073741824).toFixed(0)}GiB`;
-  sys += ` · docker硬内存上限=${INSTANCE_MEM > 0 ? (INSTANCE_MEM / 1073741824).toFixed(1) + 'GiB' : '未设(不限，靠宿主 OOM 兜底)'}`;
+  sys += ` · docker硬内存上限=${memCfg.memory > 0 ? (memCfg.memory / 1073741824).toFixed(1) + 'GiB' : '未设(不限，靠宿主 OOM 兜底)'}`;
+  sys += ` · docker Swap额外额度=${memCfg.memory > 0 ? (memCfg.swap > 0 ? `+${(memCfg.swap / 1073741824).toFixed(1)}GiB(总MemorySwap=${(memCfg.memorySwap / 1073741824).toFixed(1)}GiB)` : '0GiB(禁用swap)') : memCfg.instanceMemSwapGB > 0 ? `${memCfg.instanceMemSwapGB}GiB(未设WOC_INSTANCE_MEM_GB时不生效)` : '0GiB'}`;
   sys += ` · GPU=${ENABLE_GPU ? '开' : '关(软件渲染)'}`;
   // 宿主禁用 IPv6 而没去掉实例 nginx 的 `listen [::]` 时，nginx 起不来、桌面永远「未就绪」（#134）
   sys += ` · 实例 nginx 仅 IPv4=${NO_IPV6 ? '是' : '否'}${process.env.WOC_DISABLE_IPV6 ? '（WOC_DISABLE_IPV6 强制）' : ''}\n`;
@@ -1856,7 +1881,14 @@ export async function buildDiagnostics(instances: Instance[], sinceMs: number, m
       const gib = (n: number) => (n >= 1073741824 ? `${(n / 1073741824).toFixed(1)}GiB` : `${Math.round(n / 1048576)}MiB`);
       c += `运行参数: shm=${hc.ShmSize ? gib(hc.ShmSize) : '默认(64MiB)'} · 安全选项=${(hc.SecurityOpt || []).join(',') || '默认'}`;
       c += ` · AppArmor=${info.AppArmorProfile || '无'} · 特权=${hc.Privileged ? '是' : '否'} · IPC=${hc.IpcMode || '?'}`;
-      c += ` · 内存上限=${hc.Memory ? gib(hc.Memory) : '不限'} · pids上限=${hc.PidsLimit && hc.PidsLimit > 0 ? hc.PidsLimit : '不限'}\n`;
+      const swapDesc = hc.Memory
+        ? hc.MemorySwap === -1
+          ? '不限'
+          : hc.MemorySwap && hc.MemorySwap > hc.Memory
+            ? `+${gib(hc.MemorySwap - hc.Memory)}(总${gib(hc.MemorySwap)})`
+            : '0(禁用)'
+        : '默认';
+      c += ` · 内存上限=${hc.Memory ? gib(hc.Memory) : '不限'} · Swap=${swapDesc} · pids上限=${hc.PidsLimit && hc.PidsLimit > 0 ? hc.PidsLimit : '不限'}\n`;
       const devs = (hc.Devices || []).map((d: any) => d.PathOnHost).filter(Boolean);
       c += `设备: ${devs.join(', ') || '无'}${hc.CapAdd?.length ? ` · CapAdd=${hc.CapAdd.join(',')}` : ''}\n\n`;
     } catch (e: any) {
