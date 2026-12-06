@@ -438,11 +438,12 @@ app.post('/api/admin/users/:id/instances', async (req, reply) => {
 });
 
 app.post('/api/admin/users/:id/disable', async (req, reply) => {
-  if (!requireAdmin(req, reply)) return;
+  const admin = requireAdmin(req, reply);
+  if (!admin) return;
   const { disabled } = (req.body as any) ?? {};
   const id = (req.params as any).id;
   try {
-    const user = setDisabled(id, !!disabled);
+    const user = setDisabled(id, !!disabled, admin.id);
     if (disabled) destroyUserSessions(id);
     return { user };
   } catch (e: any) {
@@ -480,10 +481,11 @@ app.post('/api/admin/users/:id/rename', async (req, reply) => {
 });
 
 app.delete('/api/admin/users/:id', async (req, reply) => {
-  if (!requireAdmin(req, reply)) return;
+  const admin = requireAdmin(req, reply);
+  if (!admin) return;
   const id = (req.params as any).id;
   try {
-    deleteUser(id);
+    deleteUser(id, admin.id);
     destroyUserSessions(id);
     return { ok: true };
   } catch (e: any) {

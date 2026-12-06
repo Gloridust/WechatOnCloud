@@ -130,18 +130,28 @@ export function initStore() {
       }
     }
   }
-  // 离线密码找回：忘记超管密码时，停掉面板 → 在 accounts.json 给该用户加 "resetPassword": true
-  // → 重启面板。这里把其密码重置为 PANEL_ADMIN_PASSWORD（默认 wechat）、解禁，并清除标记。
+  // 离线密码找回：忘记超管密码时，停掉面板 → 给该用户加 "resetPassword": true 或一个 bcrypt 哈希
+  // → 重启面板。true 表示重置为 PANEL_ADMIN_PASSWORD（默认 wechat）；哈希则表示直接装这个新密码
+  // （推荐，见 `npm run reset-admin`，避免把密码落成默认弱口令）。处理后解禁并清除标记。
   for (const u of data.users) {
-    if ((u as any).resetPassword === true || (u as any).reset_password === true) {
+    const marker = (u as any).resetPassword ?? (u as any).reset_password;
+    if (marker === undefined || marker === null || marker === false) continue;
+    if (marker === true || marker === 'true') {
       const pw = process.env.PANEL_ADMIN_PASSWORD || DEFAULT_ADMIN_PASSWORD;
       u.passwordHash = bcrypt.hashSync(pw, 10);
       u.mustChangePassword = pw === DEFAULT_ADMIN_PASSWORD; // 重置成默认密码则提示尽快改密
-      u.disabled = false;
-      delete (u as any).resetPassword;
-      delete (u as any).reset_password;
-      console.log(`[store] 已重置用户 '${u.username}' 的密码（resetPassword 标记，密码=PANEL_ADMIN_PASSWORD 或默认 wechat）`);
+      console.log(`[store] 已重置用户 '${u.username}' 的密码（resetPassword=true，密码=PANEL_ADMIN_PASSWORD 或默认 wechat）`);
+    } else if (typeof marker === 'string' && /^\$2[aby]\$\d\d\$/.test(marker)) {
+      u.passwordHash = marker;
+      u.mustChangePassword = bcrypt.compareSync(DEFAULT_ADMIN_PASSWORD, marker);
+      console.log(`[store] 已重置用户 '${u.username}' 的密码（resetPassword=bcrypt 哈希，来自 reset-admin）`);
+    } else {
+      console.warn(`[store] 用户 '${u.username}' 的 resetPassword 标记无法识别（既不是 true 也不是 bcrypt 哈希），已跳过`);
+      continue;
     }
+    u.disabled = false;
+    delete (u as any).resetPassword;
+    delete (u as any).reset_password;
   }
   persist();
 }
@@ -201,10 +211,20 @@ export function createSub(username: string, password: string, allowedInstances: 
   return publicUser(u);
 }
 
-export function setDisabled(id: string, disabled: boolean) {
+// 可用（未禁用）的管理员数量。删/禁用管理员时用它兜底，保证面板始终还有人能登进来。
+function enabledAdminCount() {
+  return data.users.filter((u) => u.role === 'admin' && !u.disabled).length;
+}
+
+export function setDisabled(id: string, disabled: boolean, actorId?: string) {
   const u = findById(id);
   if (!u) throw new Error('用户不存在');
-  if (u.role === 'admin') throw new Error('不能禁用管理员');
+  if (u.role === 'admin' && disabled) {
+    // 多管理员场景下允许回收其它管理员（#193：临时管理员以前只能手改 JSON 才能删掉）；
+    // 但自己禁自己、或把最后一个可用管理员禁掉，都会把面板锁死。
+    if (actorId && u.id === actorId) throw new Error('不能禁用自己的账号');
+    if (enabledAdminCount() <= 1) throw new Error('至少保留一个可用的管理员');
+  }
   u.disabled = disabled;
   persist();
   return publicUser(u);
@@ -219,10 +239,15 @@ export function resetPassword(id: string, password: string) {
   return publicUser(u);
 }
 
-export function deleteUser(id: string) {
+export function deleteUser(id: string, actorId?: string) {
   const u = findById(id);
   if (!u) throw new Error('用户不存在');
-  if (u.role === 'admin') throw new Error('不能删除管理员');
+  if (u.role === 'admin') {
+    // 同上：允许回收其它管理员，但禁止删自己 / 删到没有可用的管理员。
+    if (actorId && u.id === actorId) throw new Error('不能删除自己的账号');
+    const remainingEnabled = data.users.filter((x) => x.role === 'admin' && !x.disabled && x.id !== id).length;
+    if (remainingEnabled === 0) throw new Error('至少保留一个可用的管理员');
+  }
   data.users = data.users.filter((x) => x.id !== id);
   persist();
 }
