@@ -2243,10 +2243,15 @@ function scheduleClipRestore(inst: Instance): void {
 
 // 通过 xdotool 在实例容器内输入文字（绕过 VNC keysym 限制，解决中文 IME 吞字问题）。
 // 用 base64 传递文本避免 shell 转义问题，xclip 写入剪贴板后 xdotool 模拟 Ctrl+V 粘贴；剪贴板打完归还（见上）。
+// 粘贴前确认存在聚焦的应用窗口（不是空焦点 / Openbox 占位窗口），否则直接报错拒发，避免前端清空输入框导致文字丢失。
+export const TYPE_NO_FOCUS_MSG = '当前没有聚焦的应用窗口，请先点击应用内的文本框';
 export async function typeInInstance(inst: Instance, text: string): Promise<void> {
   const b64 = Buffer.from(text, 'utf8').toString('base64');
   const cmd = [
     ...X_PRELUDE,
+    'fw=$(xdotool getwindowfocus 2>/dev/null || true)',
+    'fn=$([ -n "$fw" ] && xdotool getwindowname "$fw" 2>/dev/null || true)',
+    `if [ -z "$fw" ] || [ "$fw" = "0" ] || [ "$fn" = "Openbox" ]; then echo '${TYPE_NO_FOCUS_MSG}' >&2; exit 4; fi`,
     CLIP_SAVE,
     `echo '${b64}' | base64 -d > ${CLIP_DIR}/typed.txt`,
     // xclip -i 会 daemon 化常驻持有剪贴板选区，并继承 exec 的 stdout/stderr；不重定向的话 docker exec

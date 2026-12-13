@@ -260,7 +260,10 @@ async function req<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
     if (res.status === 401 && !isAuthProbe && location.pathname !== '/login') {
       location.assign('/login');
     }
-    throw new Error((data as any).error || `请求失败 (${res.status})`);
+    const err = new Error((data as any).error || `请求失败 (${res.status})`) as Error & { status?: number; code?: string };
+    err.status = res.status;
+    if (typeof (data as any).code === 'string') err.code = (data as any).code;
+    throw err;
   }
   return data as T;
 }

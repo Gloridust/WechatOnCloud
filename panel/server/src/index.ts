@@ -1173,6 +1173,7 @@ app.post('/api/instances/:id/type', async (req, reply) => {
     await typeInInstance(findInstance(id)!, text);
     return { ok: true };
   } catch (e: any) {
+    if (/没有聚焦的应用窗口/.test(e?.message || '')) return reply.code(422).send({ error: e.message, code: 'no_focus' });
     return reply.code(500).send({ error: e?.message || '输入失败' });
   }
 });

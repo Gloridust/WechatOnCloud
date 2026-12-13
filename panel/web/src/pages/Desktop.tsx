@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { api, appProfile, fmtUploadSize, provisionProgressText, VIEWER_ID, type Superseded } from '../api';
+import { installInputAnchorDetector, isImeEnterEvent } from '../inputAnchor';
 import { browserImageCodec, fitPasteImage, pasteImageWithFallback } from '../pasteImage';
 import { useUI } from '../ui';
 import { useAuth } from '../auth';
@@ -64,6 +65,8 @@ function installSeamlessIme(
   // 200 字」时重置（_keyboardInputReset，连同内部差分基准一起清）。上屏后若已超长，补发一个内容不变的 input 事件
   // 走它这条路：内容与基准相同、差分为空，不会给应用发任何按键，只触发重置。
   let composing = false;
+  let justEndedComposition = false;
+  let justEndedTimer: number | null = null;
   const trimKeyboardInput = () => {
     const ki = doc.getElementById('noVNC_keyboardinput') as HTMLTextAreaElement | null;
     if (composing || !ki || ki.value.length <= 200) return;
@@ -71,10 +74,21 @@ function installSeamlessIme(
   };
   const onCompositionStart = () => {
     composing = true;
+    justEndedComposition = false;
+    if (justEndedTimer !== null) {
+      win.clearTimeout(justEndedTimer);
+      justEndedTimer = null;
+    }
   };
 
   const onCompositionEnd = (e: Event) => {
     composing = false;
+    justEndedComposition = true;
+    if (justEndedTimer !== null) win.clearTimeout(justEndedTimer);
+    justEndedTimer = win.setTimeout(() => {
+      justEndedComposition = false;
+      justEndedTimer = null;
+    }, 0);
     win.setTimeout(trimKeyboardInput, 0); // 等 noVNC 同步完差分基准（它在目标阶段处理 compositionend）
     const txt = (e as CompositionEvent).data;
     if (!txt) return;
@@ -87,7 +101,14 @@ function installSeamlessIme(
   // 字母绝不接管，否则会把下一个词的拼音首字母（如"呀"的 y）当成字面字符抢走，造成"你好y呀"。字母交给输入法合成。
   const onKeyDownCapture = (ev: Event) => {
     const e = ev as KeyboardEvent;
-    if (e.isComposing) return; // 拼音合成中，交给输入法（候选数字选词也在此放行）
+    // Safari 在中文输入法按回车确认英文上屏时，会先派发 compositionend，再在同一事件轮派发 isComposing=false
+    // 的 keydown(Enter)；若不截下，该回车会同时被本队列或 KasmVNC 当成“发送消息”的 Return 送给微信。
+    if (e.key === 'Enter' && justEndedComposition && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (e.isComposing || e.keyCode === 229 || composing) return; // 拼音合成中，交给输入法（候选数字选词也在此放行）
     if (e.ctrlKey || e.altKey || e.metaKey) return; // 快捷键放行
     if (!active()) return; // 没有中文在转发 → 不接管（英文/数字走原生 keysym，零延迟）
     if (/^[0-9]$/.test(e.key)) {
@@ -169,6 +190,7 @@ function installSeamlessIme(
   doc.addEventListener('mousedown', onMouseDown, true);
   win.addEventListener('keydown', onKeyDownCapture, true);
   return () => {
+    if (justEndedTimer !== null) win.clearTimeout(justEndedTimer);
     doc.removeEventListener('compositionstart', onCompositionStart, true);
     doc.removeEventListener('compositionend', onCompositionEnd, true);
     doc.removeEventListener('beforeinput', onBeforeInput, true);
@@ -636,6 +658,12 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   };
   const [imeText, setImeText] = useState('');
   const [imeSending, setImeSending] = useState(false);
+  // 转发模式文本框锚点：必须用鼠标点中桌面内的文本框（I-beam 光标）才允许发送，避免未聚焦文本框时消息凭空消失。
+  const [inputAnchor, setInputAnchor] = useState(false);
+  const imeComposingRef = useRef(false);
+  const imeJustEndedRef = useRef(false);
+  const imeJustEndedTimer = useRef<number | null>(null);
+  const lastAnchorHintRef = useRef(0);
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(''); // 进行中的上传进度文案（「37%」「(2/5) 80%」）
   const uploadQueue = useRef<File[]>([]);
@@ -688,6 +716,13 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     setShowClip(false);
     setClipText('');
     setImeText('');
+    setInputAnchor(false);
+    imeComposingRef.current = false;
+    imeJustEndedRef.current = false;
+    if (imeJustEndedTimer.current !== null) {
+      window.clearTimeout(imeJustEndedTimer.current);
+      imeJustEndedTimer.current = null;
+    }
     setProbing(true);
     setSuperseded(null); // 被接管是按实例算的：换到别的实例先照常连，回来时轮询会再次发现
     recovering.current = false;
@@ -944,6 +979,22 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     );
     return cleanup;
   }, [inputMode, showVnc, frameLoaded, frameGen, id]);
+
+  // 转发模式：监听桌面点击与远端光标，只有鼠标点到文本框（I-beam）才建立输入锚点；
+  // 切实例 / 重连 / 只读 / 切模式时自动清除锚点，要求重新点中目标文本框。
+  useEffect(() => {
+    setInputAnchor(false);
+    if (inputMode !== 'forward' || !showVnc || !frameLoaded || !id || readOnly) return;
+    const doc = frameRef.current?.contentDocument;
+    if (!doc) return;
+    return installInputAnchorDetector(doc, setInputAnchor);
+  }, [inputMode, showVnc, frameLoaded, frameGen, id, readOnly]);
+
+  useEffect(() => {
+    return () => {
+      if (imeJustEndedTimer.current !== null) window.clearTimeout(imeJustEndedTimer.current);
+    };
+  }, []);
 
   // 音频/麦克风桥接：实例就绪即自动连接 kclient 的音频流（扬声器恒开，无需手动找工具条）；
   // 仅当本实例处于焦点（标签页可见且窗口聚焦）时出声/收音，失焦立即断开，避免多实例多端串音。
@@ -1355,6 +1406,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   // 在面板的真实 textarea 里用原生输入法打字，100% 可靠，不依赖 VNC 的 enable_ime / 合成事件。
   const pressKey = async (key: string) => {
     if (!id) return;
+    if (key === 'Escape') setInputAnchor(false);
     try {
       await api.keyInInstance(id, key);
     } catch (e: any) {
@@ -1362,9 +1414,20 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     }
   };
 
+  const warnNoAnchor = () => {
+    const now = Date.now();
+    if (now - lastAnchorHintRef.current < 2000) return;
+    lastAnchorHintRef.current = now;
+    toast('请先用鼠标点击应用内的文本框，再发送（已保留当前文字）', 'error');
+  };
+
   const sendImeText = async () => {
     const t = imeText;
-    if (!t.trim() || !id) return;
+    if (!t.trim() || !id || imeSending) return;
+    if (!inputAnchor) {
+      warnNoAnchor();
+      return;
+    }
     setImeSending(true);
     try {
       noteTyped(clip.current, t);
@@ -1376,6 +1439,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
       if (autoEnter) await api.keyInInstance(id, 'Return');
       setImeText('');
     } catch (e: any) {
+      if (e?.code === 'no_focus') setInputAnchor(false);
       toast(e?.message || '发送失败：请确认实例已「升级实例」（镜像含 xclip/xdotool）', 'error');
     } finally {
       setImeSending(false);
@@ -1950,10 +2014,33 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                   value={imeText}
                   disabled={readOnly}
                   onChange={(e) => setImeText(e.target.value)}
+                  onCompositionStart={() => {
+                    imeComposingRef.current = true;
+                    imeJustEndedRef.current = false;
+                    if (imeJustEndedTimer.current !== null) {
+                      window.clearTimeout(imeJustEndedTimer.current);
+                      imeJustEndedTimer.current = null;
+                    }
+                  }}
+                  onCompositionEnd={() => {
+                    imeComposingRef.current = false;
+                    imeJustEndedRef.current = true;
+                    if (imeJustEndedTimer.current !== null) window.clearTimeout(imeJustEndedTimer.current);
+                    imeJustEndedTimer.current = window.setTimeout(() => {
+                      imeJustEndedRef.current = false;
+                      imeJustEndedTimer.current = null;
+                    }, 0);
+                  }}
                   onKeyDown={(e) => {
                     void beat();
                     if (e.key === 'Enter' && !e.shiftKey) {
+                      // 中文输入法里输入英文后按回车确认上屏，不能误触发发送
+                      if (isImeEnterEvent(e.nativeEvent, imeComposingRef.current, imeJustEndedRef.current)) return;
                       e.preventDefault();
+                      if (!inputAnchor) {
+                        if (imeText.trim()) warnNoAnchor();
+                        return;
+                      }
                       sendImeText();
                     }
                   }}
@@ -1962,16 +2049,25 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                       ? '这个实例已在别处打开；要在这里用，请点桌面上的「在这里继续使用」'
                       : readOnly
                       ? `「${control?.holder}」正在操作，你当前为只读；要操作请点桌面上的「申请控制」`
-                      : narrow
-                        ? autoEnter
-                          ? '中文输入，回车发送'
-                          : '中文输入，回车填入'
-                        : autoEnter
-                          ? '中文输入这里 → 回车直接发送到应用（先点好应用的输入框）。Shift+回车换行。'
-                          : '中文输入这里 → 回车只把文字填进应用输入框，不自动发送（发送由你按）。Shift+回车换行。'
+                      : !inputAnchor
+                        ? narrow
+                          ? '先点应用文本框再发送'
+                          : '请先用鼠标点击应用内的文本框（可先在此输入，点到文本框后再发送）。Shift+回车换行。'
+                        : narrow
+                          ? autoEnter
+                            ? '中文输入，回车发送'
+                            : '中文输入，回车填入'
+                          : autoEnter
+                            ? '中文输入这里 → 回车直接发送到应用。Shift+回车换行。'
+                            : '中文输入这里 → 回车只把文字填进应用输入框，不自动发送（发送由你按）。Shift+回车换行。'
                   }
                   rows={1}
                 />
+                {!readOnly && !inputAnchor && !narrow && (
+                  <span className="iv-imebar-anchor" title="请先用鼠标点击应用内的文本框，确认输入位置后再发送">
+                    未选文本框
+                  </span>
+                )}
                 <button
                   className={'iv-imebar-tool' + (autoEnter ? ' on' : '')}
                   title={
@@ -1986,8 +2082,9 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                   <KeyIcon d={ICON_ENTER} />
                 </button>
                 <button
-                  className="btn btn-primary iv-imebar-send"
-                  disabled={imeSending || !imeText.trim() || readOnly}
+                  className={'btn iv-imebar-send' + (inputAnchor ? ' btn-primary' : '')}
+                  disabled={imeSending || !imeText.trim() || readOnly || !inputAnchor}
+                  title={!inputAnchor ? '请先用鼠标点击应用内的文本框，确认输入位置后再发送' : undefined}
                   onClick={sendImeText}
                 >
                   {imeSending ? '发送中' : autoEnter ? '发送' : '填入'}
