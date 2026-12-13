@@ -12,11 +12,24 @@ import { RowMenu, type RowMenuItem } from '../parts';
 
 // KasmVNC noVNC 页面；反代按实例隔离：/desktop/<id>/* → 对应容器，注入凭据。
 // ws 地址带上本页的查看者标识（noVNC 先解码 path 再拼进地址），面板据此做「同一实例只在一处显示」，转发前会去掉。
+// idle_disconnect：KasmVNC 1.5.x 在 iframe 内默认 20 分钟无画面内操作即强制跳转 disconnected.html
+// （弹「Session Disconnected」），且其内部用 `kasmIdleDisconnectInS || 1200`，填 0 会退回 20 分钟；
+// 这里给 1 年（525600 分钟）关闭 20 分钟空闲断连。
+const VNC_IDLE_DISCONNECT_MIN = 525600;
 function desktopUrl(id: string) {
   return (
     `/desktop/${id}/vnc/index.html?autoconnect=1&path=desktop/${id}/websockify%3Fwoc_viewer%3D${VIEWER_ID}&resize=remote` +
-    '&reconnect=true&reconnect_delay=2000&clipboard_up=true&clipboard_down=true&clipboard_seamless=true'
+    `&reconnect=true&reconnect_delay=2000&idle_disconnect=${VNC_IDLE_DISCONNECT_MIN}` +
+    '&clipboard_up=true&clipboard_down=true&clipboard_seamless=true'
   );
+}
+
+function isDisconnectedPage(doc: Document | null | undefined): boolean {
+  try {
+    return !!doc?.location?.pathname?.endsWith('/disconnected.html');
+  } catch {
+    return false;
+  }
 }
 
 // 「无感输入」钩子：装进同源 iframe，让用户直接在微信里打中文。
@@ -899,6 +912,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   useEffect(() => {
     try {
       window.localStorage.setItem('enable_ime', inputMode === 'seamless' ? 'true' : 'false');
+      window.localStorage.setItem('idle_disconnect', String(VNC_IDLE_DISCONNECT_MIN));
     } catch {
       /* 隐私模式等禁用 localStorage：忽略 */
     }
@@ -1088,6 +1102,10 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     let disconnectedTicks = 0;
     const t = window.setInterval(() => {
       const doc = frameRef.current?.contentDocument;
+      if (isDisconnectedPage(doc)) {
+        recoverFromFatal('桌面会话已断开（KasmVNC disconnected.html）');
+        return;
+      }
       const fatal = fatalErrorMsg(doc, onExtensionError);
       if (fatal) {
         recoverFromFatal(fatal);
@@ -1130,6 +1148,21 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     return () => window.clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showVnc, frameLoaded, id]);
+
+  // 捕获 KasmVNC iframe 发出的空闲超时通知：防止页面在 10s 后被 replace 成 disconnected.html 卡死。
+  useEffect(() => {
+    if (!showVnc || !id) return;
+    const onMsg = (ev: MessageEvent) => {
+      if (ev.origin !== window.location.origin) return;
+      if (ev.source !== frameRef.current?.contentWindow) return;
+      if (ev.data?.action === 'idle_session_timeout') {
+        recoverFromFatal('桌面空闲超时断开，自动重连');
+      }
+    };
+    window.addEventListener('message', onMsg);
+    return () => window.removeEventListener('message', onMsg);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showVnc, id]);
 
   // 更快的致命崩溃捕获：直接监听同源 iframe window 的 'error'（KasmVNC 报 Uncaught 时同步触发，比 3s 轮询快），
   // 但仅在延迟复核确认致命错误浮层真的弹出后才重连——排除良性报错，杜绝误重载。
@@ -1742,10 +1775,36 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
               setFrameLoaded(true);
               setFrameGen((g) => g + 1); // iframe 页内换文档时也要重挂监听（见 frameGen 定义处）
               if (superseded) return;
+              const doc = frameRef.current?.contentDocument;
+              // KasmVNC 在空闲超时或收到 graceful disconnect 时会把 iframe 跳转到 disconnected.html，
+              // 该页面没有 noVNC_* 状态类、不会自动重连；检测到后立刻走自愈（先查是否被别处接管，未接管则自动重连）。
+              if (isDisconnectedPage(doc)) {
+                recoverFromFatal('桌面会话已断开（KasmVNC disconnected.html）');
+                return;
+              }
               if (id) api.clientLog(id, 'iframe 已加载（noVNC 页面就绪，开始连 VNC）');
               setTimeout(() => {
                 focusFrame(); // 加载完把键盘焦点交给 VNC
                 injectVncStyle(); // 让原生控制条在深色背景下可见
+                // 同步把 KasmVNC 运行时 idle timeout 拉长到 1 年；先补一个对应 <option>，
+                // 避免 KasmVNC 的 forceSetting -> saveSetting 因下拉框里没有该选项而把 localStorage 写回 10 分钟。
+                try {
+                  const d = frameRef.current?.contentDocument;
+                  const sel = d?.getElementById('noVNC_setting_idle_disconnect') as HTMLSelectElement | null;
+                  const val = String(VNC_IDLE_DISCONNECT_MIN);
+                  if (sel && !Array.from(sel.options).some((o) => o.value === val)) {
+                    const opt = d!.createElement('option');
+                    opt.value = val;
+                    opt.textContent = val;
+                    sel.appendChild(opt);
+                  }
+                  frameRef.current?.contentWindow?.postMessage(
+                    { action: 'set_idle_timeout', value: VNC_IDLE_DISCONNECT_MIN * 60 },
+                    window.location.origin,
+                  );
+                } catch {
+                  /* ignore */
+                }
                 // 无感输入模式的键盘钩子由单独的 effect（依赖 inputMode/frameLoaded）安装，不在此处；
                 // 转发模式则 enable_ime=false，直接打字走纯 keysym（英文/数字正常），中文用底部输入条。
               }, 500);
