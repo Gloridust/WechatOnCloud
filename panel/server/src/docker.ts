@@ -1183,18 +1183,33 @@ export async function removeContainerById(idOrName: string): Promise<void> {
   await docker.getContainer(idOrName).remove({ force: true });
 }
 
-// 取实例容器的"working set"内存（MB）：等同 docker stats 显示值 = usage - inactive_file。
+// 取实例容器【不可回收】的内存（MB）= 匿名内存 + shmem（tmpfs / /dev/shm / 共享匿名映射）。
 // 用于 watchdog 检测 KasmVNC/Xvnc 长跑泄漏（21 小时可涨到 ~9 GiB），无法读取时返回 0（视为"暂未知"，
 // 不触发自愈，避免容器刚启动 stats 不可用就被误杀）。一次性 stats、不订阅 stream。
+//
+// 不用 docker stats 的口径（usage - inactive_file）：它把 active_file（微信长跑反复读聊天库、图片、视频
+// 留下的页缓存）也算进去，页缓存内核随时可回收，却让健康实例越跑越"胖"、被 soft 误判为泄漏而重建（#198）。
+// 泄漏是进程堆（anon）；shmem 无 swap 时同样回收不掉，一并计入。
+//   cgroup v2：memory.stat 的 anon + shmem
+//   cgroup v1：total_rss + total_shmem（缺 total_* 时退到 rss / shmem）
+// 两者都读不到（非 Linux 宿主等）才退回旧口径，保证 watchdog 不因字段缺失而失效。
 export async function instanceMemoryMB(inst: Instance): Promise<number> {
   try {
     const c = docker.getContainer(inst.containerName);
     const s: any = await c.stats({ stream: false } as any);
-    const usage = Number(s?.memory_stats?.usage) || 0;
-    const inactive = Number(
-      s?.memory_stats?.stats?.inactive_file ?? s?.memory_stats?.stats?.total_inactive_file,
-    ) || 0;
-    const bytes = Math.max(0, usage - inactive);
+    const st = s?.memory_stats?.stats || {};
+    const pick = (...keys: string[]): number | undefined => {
+      for (const k of keys) if (st[k] !== undefined) return Number(st[k]) || 0;
+      return undefined;
+    };
+    const anon = pick('anon', 'total_rss', 'rss');
+    let bytes: number;
+    if (anon !== undefined) {
+      bytes = anon + (pick('total_shmem', 'shmem') ?? 0);
+    } else {
+      const usage = Number(s?.memory_stats?.usage) || 0;
+      bytes = Math.max(0, usage - (pick('inactive_file', 'total_inactive_file') ?? 0));
+    }
     return Math.round(bytes / 1024 / 1024);
   } catch {
     return 0;
