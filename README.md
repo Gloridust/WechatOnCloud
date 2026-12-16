@@ -242,6 +242,14 @@ docker compose up -d            # compose 默认优先用本地镜像，不会�
 
 ---
 
+## 许可证
+
+本项目以 [MIT](LICENSE) 协议开源。
+
+云微不包含、也不分发微信 / QQ 客户端：它们由用户在面板里从腾讯官方下载安装，使用时受腾讯各自的软件许可及服务协议约束。
+
+---
+
 <div align="center">
 <sub>如果这个项目帮到了你，欢迎点个 ⭐ Star 支持一下 ·
 <a href="https://github.com/Gloridust/WechatOnCloud/issues">反馈问题</a> ·
