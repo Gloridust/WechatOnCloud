@@ -26,6 +26,7 @@ jobs:
           fetch-depth: 1
 
       - uses: anthropics/claude-code-action@v1
+        id: claude
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
@@ -57,4 +58,17 @@ jobs:
           claude_args: |
             --model claude-sonnet-5-5
             --max-turns 40
-            --allowedTools "Read,Glob,Grep,Write(/tmp/**),Bash(gh issue list:*),Bash(gh issue view:*),Bash(gh issue edit:*),Bash(gh issue create:*),Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh release list:*),Bash(gh release view:*),Bash(gh run list:*)"
+            --allowedTools "Read,Glob,Grep,Write(//tmp/**),Bash(gh issue list:*),Bash(gh issue view:*),Bash(gh issue edit:*),Bash(gh issue create:*),Bash(gh pr list:*),Bash(gh pr view:*),Bash(gh release list:*),Bash(gh release view:*),Bash(gh run list:*)"
+
+      - name: Report denied tool calls
+        if: always() && steps.claude.outputs.execution_file != ''
+        env:
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          jq -r '
+            ([.[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use")
+              | {key: .id, value: "\(.name) \(.input | tostring | .[0:300])"}] | from_entries) as $uses
+            | .[] | select(.type == "user") | .message.content[]?
+            | select(.type == "tool_result" and .is_error == true and ((.content | tostring) | test("permission"; "i")))
+            | "::warning::denied \($uses[.tool_use_id] // .tool_use_id)"
+          ' "$EXEC_FILE" || true
