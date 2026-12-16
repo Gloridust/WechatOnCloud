@@ -1165,15 +1165,16 @@ app.post('/api/instances/:id/type', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
-  const { text } = (req.body as any) ?? {};
+  const { text, verify } = (req.body as any) ?? {};
   if (!text || typeof text !== 'string' || text.length > 500) return reply.code(400).send({ error: '文字为空或过长' });
   const busy = claimControl(u, id, req);
   if (busy) return reply.code(409).send(busy);
   try {
-    await typeInInstance(findInstance(id)!, text);
+    await typeInInstance(findInstance(id)!, text, !!verify);
     return { ok: true };
   } catch (e: any) {
     if (/没有聚焦的应用窗口/.test(e?.message || '')) return reply.code(422).send({ error: e.message, code: 'no_focus' });
+    if (/未选中文本框/.test(e?.message || '')) return reply.code(422).send({ error: e.message, code: 'not_pasted' });
     return reply.code(500).send({ error: e?.message || '输入失败' });
   }
 });

@@ -1585,20 +1585,6 @@ body {
   flex: 0 0 auto;
   padding: 0 18px;
 }
-.iv-imebar-anchor {
-  flex: 0 0 auto;
-  height: 28px;
-  padding: 0 10px;
-  display: inline-flex;
-  align-items: center;
-  border-radius: 999px;
-  font-size: 12px;
-  font-weight: 500;
-  color: var(--muted);
-  background: var(--trough);
-  white-space: nowrap;
-  user-select: none;
-}
 /* 输入条上的小开关（功能键折叠 / 自动回车）：开启态绿墨描边 */
 .iv-imebar-tool {
   height: 38px;

@@ -475,8 +475,12 @@ export const api = {
     }),
   controlBeat: (id: string) => req<{ mine: boolean; holder: string }>(`/api/instances/${id}/control/beat`, { method: 'POST', headers: viewerHeader }),
   controlTake: (id: string) => req<{ mine: boolean; holder: string }>(`/api/instances/${id}/control/take`, { method: 'POST', headers: viewerHeader }),
-  typeInInstance: (id: string, text: string) =>
-    req(`/api/instances/${id}/type`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ text }) }),
+  typeInInstance: (id: string, text: string, opts?: { verify?: boolean }) =>
+    req(`/api/instances/${id}/type`, {
+      method: 'POST',
+      headers: viewerHeader,
+      body: JSON.stringify(opts?.verify ? { text, verify: true } : { text }),
+    }),
   // 本机剪贴板文字粘进应用（粘贴桥判断本机比容器新时用；贴完留在容器剪贴板）
   pasteText: (id: string, text: string) =>
     req(`/api/instances/${id}/paste-text`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ text }) }),

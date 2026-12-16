@@ -2243,10 +2243,106 @@ function scheduleClipRestore(inst: Instance): void {
 
 // 通过 xdotool 在实例容器内输入文字（绕过 VNC keysym 限制，解决中文 IME 吞字问题）。
 // 用 base64 传递文本避免 shell 转义问题，xclip 写入剪贴板后 xdotool 模拟 Ctrl+V 粘贴；剪贴板打完归还（见上）。
-// 粘贴前确认存在聚焦的应用窗口（不是空焦点 / Openbox 占位窗口），否则直接报错拒发，避免前端清空输入框导致文字丢失。
+// 粘贴前确认存在聚焦的应用窗口（不是空焦点 / Openbox 占位窗口）。
+// verify=true（转发输入条使用）：粘贴前后用 X11 XGetImage 对比当前聚焦窗口画面像素，确认文字真正贴进了输入框；
+// 若 350ms 内窗口画面零像素变化，说明当前没有聚焦任何文本框，返回退出码 5 拒发，让前端不发回车并完整保留用户输入。
 export const TYPE_NO_FOCUS_MSG = '当前没有聚焦的应用窗口，请先点击应用内的文本框';
-export async function typeInInstance(inst: Instance, text: string): Promise<void> {
+export const TYPE_NOT_PASTED_MSG = '当前未选中文本框（文字已保留），请先点击应用内的输入框后再发送';
+const VERIFY_PASTE_PY = `import ctypes, ctypes.util, os, subprocess, sys, time
+cmd = ['xdotool', 'keyup', '--delay', '0'] + '${XDO_RELEASE_MODS}'.split() + ['key', 'ctrl+v']
+try:
+    x11 = ctypes.CDLL(ctypes.util.find_library('X11') or 'libX11.so.6')
+    class XWindowAttributes(ctypes.Structure):
+        _fields_ = [
+            ('x', ctypes.c_int), ('y', ctypes.c_int), ('width', ctypes.c_int), ('height', ctypes.c_int),
+            ('border_width', ctypes.c_int), ('depth', ctypes.c_int), ('visual', ctypes.c_void_p),
+            ('root', ctypes.c_ulong), ('c_class', ctypes.c_int), ('bit_gravity', ctypes.c_int),
+            ('win_gravity', ctypes.c_int), ('backing_store', ctypes.c_int), ('backing_planes', ctypes.c_ulong),
+            ('backing_pixel', ctypes.c_ulong), ('save_under', ctypes.c_int), ('colormap', ctypes.c_ulong),
+            ('map_installed', ctypes.c_int), ('map_state', ctypes.c_int), ('all_event_masks', ctypes.c_long),
+            ('your_event_mask', ctypes.c_long), ('do_not_propagate_mask', ctypes.c_long),
+            ('override_redirect', ctypes.c_int), ('screen', ctypes.c_void_p),
+        ]
+    class XImage(ctypes.Structure):
+        _fields_ = [
+            ('width', ctypes.c_int), ('height', ctypes.c_int), ('xoffset', ctypes.c_int), ('format', ctypes.c_int),
+            ('data', ctypes.c_void_p), ('byte_order', ctypes.c_int), ('bitmap_unit', ctypes.c_int),
+            ('bitmap_bit_order', ctypes.c_int), ('bitmap_pad', ctypes.c_int), ('depth', ctypes.c_int),
+            ('bytes_per_line', ctypes.c_int), ('bits_per_pixel', ctypes.c_int),
+        ]
+    ERR_CB = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+    _err_cb = ERR_CB(lambda d, e: 0)
+    x11.XSetErrorHandler.argtypes = [ERR_CB]
+    x11.XSetErrorHandler(_err_cb)
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XGetWindowAttributes.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(XWindowAttributes)]
+    x11.XTranslateCoordinates.restype = ctypes.c_int
+    x11.XTranslateCoordinates.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong)]
+    x11.XGetImage.restype = ctypes.c_void_p
+    x11.XGetImage.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_int, ctypes.c_uint, ctypes.c_uint, ctypes.c_ulong, ctypes.c_int]
+    x11.XDestroyImage.argtypes = [ctypes.c_void_p]
+    fw = int(sys.argv[1])
+    dpy = x11.XOpenDisplay(os.environ.get('DISPLAY', ':1').encode())
+    if not dpy:
+        subprocess.run(cmd, check=True)
+        sys.exit(0)
+    root = x11.XDefaultRootWindow(dpy)
+    rattr, wattr = XWindowAttributes(), XWindowAttributes()
+    if not x11.XGetWindowAttributes(dpy, root, ctypes.byref(rattr)) or not x11.XGetWindowAttributes(dpy, fw, ctypes.byref(wattr)):
+        subprocess.run(cmd, check=True)
+        sys.exit(0)
+    rx, ry, child = ctypes.c_int(), ctypes.c_int(), ctypes.c_ulong()
+    x11.XTranslateCoordinates(dpy, fw, root, 0, 0, ctypes.byref(rx), ctypes.byref(ry), ctypes.byref(child))
+    x0 = max(0, rx.value)
+    y0 = max(0, ry.value)
+    x1 = min(rattr.width, rx.value + wattr.width)
+    y1 = min(rattr.height, ry.value + wattr.height)
+    w, h = x1 - x0, y1 - y0
+    if w <= 0 or h <= 0:
+        subprocess.run(cmd, check=True)
+        sys.exit(0)
+    def grab():
+        p = x11.XGetImage(dpy, root, x0, y0, w, h, 0xffffffff, 2)
+        if not p:
+            return None
+        img = ctypes.cast(p, ctypes.POINTER(XImage)).contents
+        buf = ctypes.string_at(img.data, img.bytes_per_line * h)
+        x11.XDestroyImage(p)
+        return buf
+    b0 = grab()
+except Exception:
+    subprocess.run(cmd, check=True)
+    sys.exit(0)
+subprocess.run(cmd, check=True)
+if b0 is None:
+    sys.exit(0)
+deadline = time.monotonic() + 0.35
+while time.monotonic() < deadline:
+    b1 = grab()
+    if b1 is None or b1 != b0:
+        sys.exit(0)
+    time.sleep(0.025)
+sys.exit(5)`;
+
+export async function typeInInstance(inst: Instance, text: string, verify = false): Promise<void> {
   const b64 = Buffer.from(text, 'utf8').toString('base64');
+  const pasteStep = verify
+    ? [
+        'if command -v python3 >/dev/null 2>&1; then',
+        '  rc=0',
+        '  python3 - "$fw" <<\'__WOC_PY__\' || rc=$?',
+        VERIFY_PASTE_PY,
+        '__WOC_PY__',
+        `  if [ "$rc" = "5" ]; then echo '${TYPE_NOT_PASTED_MSG}' >&2; exit 5; fi`,
+        '  [ "$rc" = "0" ] || exit "$rc"',
+        'else',
+        `  ${xdoKey('ctrl+v')}`,
+        'fi',
+      ]
+    : [xdoKey('ctrl+v')];
   const cmd = [
     ...X_PRELUDE,
     'fw=$(xdotool getwindowfocus 2>/dev/null || true)',
@@ -2257,7 +2353,7 @@ export async function typeInInstance(inst: Instance, text: string): Promise<void
     // xclip -i 会 daemon 化常驻持有剪贴板选区，并继承 exec 的 stdout/stderr；不重定向的话 docker exec
     // 要等这俩 fd 关闭，实测每次卡 ~2s。重定向到 /dev/null 后台后，整条链路从 ~2.1s 降到 ~0.08s。
     `xclip -selection clipboard -i ${CLIP_DIR}/typed.txt >/dev/null 2>&1`,
-    xdoKey('ctrl+v'),
+    ...pasteStep,
   ].join('\n');
   await withClipLock(inst.id, async () => {
     cancelClipRestore(inst.id);
