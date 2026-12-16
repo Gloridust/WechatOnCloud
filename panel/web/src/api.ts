@@ -260,7 +260,10 @@ async function req<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
     if (res.status === 401 && !isAuthProbe && location.pathname !== '/login') {
       location.assign('/login');
     }
-    throw new Error((data as any).error || `请求失败 (${res.status})`);
+    const err = new Error((data as any).error || `请求失败 (${res.status})`) as Error & { status?: number; code?: string };
+    err.status = res.status;
+    if (typeof (data as any).code === 'string') err.code = (data as any).code;
+    throw err;
   }
   return data as T;
 }
@@ -472,8 +475,12 @@ export const api = {
     }),
   controlBeat: (id: string) => req<{ mine: boolean; holder: string }>(`/api/instances/${id}/control/beat`, { method: 'POST', headers: viewerHeader }),
   controlTake: (id: string) => req<{ mine: boolean; holder: string }>(`/api/instances/${id}/control/take`, { method: 'POST', headers: viewerHeader }),
-  typeInInstance: (id: string, text: string) =>
-    req(`/api/instances/${id}/type`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ text }) }),
+  typeInInstance: (id: string, text: string, opts?: { verify?: boolean }) =>
+    req(`/api/instances/${id}/type`, {
+      method: 'POST',
+      headers: viewerHeader,
+      body: JSON.stringify(opts?.verify ? { text, verify: true } : { text }),
+    }),
   // 本机剪贴板文字粘进应用（粘贴桥判断本机比容器新时用；贴完留在容器剪贴板）
   pasteText: (id: string, text: string) =>
     req(`/api/instances/${id}/paste-text`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ text }) }),

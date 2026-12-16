@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { api, appProfile, fmtUploadSize, provisionProgressText, VIEWER_ID, type Superseded } from '../api';
+import { isImeEnterEvent } from '../inputAnchor';
 import { browserImageCodec, fitPasteImage, pasteImageWithFallback } from '../pasteImage';
 import { useUI } from '../ui';
 import { useAuth } from '../auth';
@@ -11,11 +12,24 @@ import { RowMenu, type RowMenuItem } from '../parts';
 
 // KasmVNC noVNC 页面；反代按实例隔离：/desktop/<id>/* → 对应容器，注入凭据。
 // ws 地址带上本页的查看者标识（noVNC 先解码 path 再拼进地址），面板据此做「同一实例只在一处显示」，转发前会去掉。
+// idle_disconnect：KasmVNC 1.5.x 在 iframe 内默认 20 分钟无画面内操作即强制跳转 disconnected.html
+// （弹「Session Disconnected」），且其内部用 `kasmIdleDisconnectInS || 1200`，填 0 会退回 20 分钟；
+// 这里给 1 年（525600 分钟）关闭 20 分钟空闲断连。
+const VNC_IDLE_DISCONNECT_MIN = 525600;
 function desktopUrl(id: string) {
   return (
     `/desktop/${id}/vnc/index.html?autoconnect=1&path=desktop/${id}/websockify%3Fwoc_viewer%3D${VIEWER_ID}&resize=remote` +
-    '&reconnect=true&reconnect_delay=2000&clipboard_up=true&clipboard_down=true&clipboard_seamless=true'
+    `&reconnect=true&reconnect_delay=2000&idle_disconnect=${VNC_IDLE_DISCONNECT_MIN}` +
+    '&clipboard_up=true&clipboard_down=true&clipboard_seamless=true'
   );
+}
+
+function isDisconnectedPage(doc: Document | null | undefined): boolean {
+  try {
+    return !!doc?.location?.pathname?.endsWith('/disconnected.html');
+  } catch {
+    return false;
+  }
 }
 
 // 「无感输入」钩子：装进同源 iframe，让用户直接在微信里打中文。
@@ -64,6 +78,8 @@ function installSeamlessIme(
   // 200 字」时重置（_keyboardInputReset，连同内部差分基准一起清）。上屏后若已超长，补发一个内容不变的 input 事件
   // 走它这条路：内容与基准相同、差分为空，不会给应用发任何按键，只触发重置。
   let composing = false;
+  let justEndedComposition = false;
+  let justEndedTimer: number | null = null;
   const trimKeyboardInput = () => {
     const ki = doc.getElementById('noVNC_keyboardinput') as HTMLTextAreaElement | null;
     if (composing || !ki || ki.value.length <= 200) return;
@@ -71,10 +87,21 @@ function installSeamlessIme(
   };
   const onCompositionStart = () => {
     composing = true;
+    justEndedComposition = false;
+    if (justEndedTimer !== null) {
+      win.clearTimeout(justEndedTimer);
+      justEndedTimer = null;
+    }
   };
 
   const onCompositionEnd = (e: Event) => {
     composing = false;
+    justEndedComposition = true;
+    if (justEndedTimer !== null) win.clearTimeout(justEndedTimer);
+    justEndedTimer = win.setTimeout(() => {
+      justEndedComposition = false;
+      justEndedTimer = null;
+    }, 0);
     win.setTimeout(trimKeyboardInput, 0); // 等 noVNC 同步完差分基准（它在目标阶段处理 compositionend）
     const txt = (e as CompositionEvent).data;
     if (!txt) return;
@@ -87,7 +114,14 @@ function installSeamlessIme(
   // 字母绝不接管，否则会把下一个词的拼音首字母（如"呀"的 y）当成字面字符抢走，造成"你好y呀"。字母交给输入法合成。
   const onKeyDownCapture = (ev: Event) => {
     const e = ev as KeyboardEvent;
-    if (e.isComposing) return; // 拼音合成中，交给输入法（候选数字选词也在此放行）
+    // Safari 在中文输入法按回车确认英文上屏时，会先派发 compositionend，再在同一事件轮派发 isComposing=false
+    // 的 keydown(Enter)；若不截下，该回车会同时被本队列或 KasmVNC 当成“发送消息”的 Return 送给微信。
+    if (e.key === 'Enter' && justEndedComposition && !e.isComposing && e.keyCode !== 229) {
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (e.isComposing || e.keyCode === 229 || composing) return; // 拼音合成中，交给输入法（候选数字选词也在此放行）
     if (e.ctrlKey || e.altKey || e.metaKey) return; // 快捷键放行
     if (!active()) return; // 没有中文在转发 → 不接管（英文/数字走原生 keysym，零延迟）
     if (/^[0-9]$/.test(e.key)) {
@@ -169,6 +203,7 @@ function installSeamlessIme(
   doc.addEventListener('mousedown', onMouseDown, true);
   win.addEventListener('keydown', onKeyDownCapture, true);
   return () => {
+    if (justEndedTimer !== null) win.clearTimeout(justEndedTimer);
     doc.removeEventListener('compositionstart', onCompositionStart, true);
     doc.removeEventListener('compositionend', onCompositionEnd, true);
     doc.removeEventListener('beforeinput', onBeforeInput, true);
@@ -636,6 +671,10 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   };
   const [imeText, setImeText] = useState('');
   const [imeSending, setImeSending] = useState(false);
+  const lastSentTextRef = useRef('');
+  const imeComposingRef = useRef(false);
+  const imeJustEndedRef = useRef(false);
+  const imeJustEndedTimer = useRef<number | null>(null);
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(''); // 进行中的上传进度文案（「37%」「(2/5) 80%」）
   const uploadQueue = useRef<File[]>([]);
@@ -688,6 +727,13 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     setShowClip(false);
     setClipText('');
     setImeText('');
+    lastSentTextRef.current = '';
+    imeComposingRef.current = false;
+    imeJustEndedRef.current = false;
+    if (imeJustEndedTimer.current !== null) {
+      window.clearTimeout(imeJustEndedTimer.current);
+      imeJustEndedTimer.current = null;
+    }
     setProbing(true);
     setSuperseded(null); // 被接管是按实例算的：换到别的实例先照常连，回来时轮询会再次发现
     recovering.current = false;
@@ -864,6 +910,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   useEffect(() => {
     try {
       window.localStorage.setItem('enable_ime', inputMode === 'seamless' ? 'true' : 'false');
+      window.localStorage.setItem('idle_disconnect', String(VNC_IDLE_DISCONNECT_MIN));
     } catch {
       /* 隐私模式等禁用 localStorage：忽略 */
     }
@@ -944,6 +991,12 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     );
     return cleanup;
   }, [inputMode, showVnc, frameLoaded, frameGen, id]);
+
+  useEffect(() => {
+    return () => {
+      if (imeJustEndedTimer.current !== null) window.clearTimeout(imeJustEndedTimer.current);
+    };
+  }, []);
 
   // 音频/麦克风桥接：实例就绪即自动连接 kclient 的音频流（扬声器恒开，无需手动找工具条）；
   // 仅当本实例处于焦点（标签页可见且窗口聚焦）时出声/收音，失焦立即断开，避免多实例多端串音。
@@ -1037,6 +1090,10 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     let disconnectedTicks = 0;
     const t = window.setInterval(() => {
       const doc = frameRef.current?.contentDocument;
+      if (isDisconnectedPage(doc)) {
+        recoverFromFatal('桌面会话已断开（KasmVNC disconnected.html）');
+        return;
+      }
       const fatal = fatalErrorMsg(doc, onExtensionError);
       if (fatal) {
         recoverFromFatal(fatal);
@@ -1079,6 +1136,21 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     return () => window.clearInterval(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [showVnc, frameLoaded, id]);
+
+  // 捕获 KasmVNC iframe 发出的空闲超时通知：防止页面在 10s 后被 replace 成 disconnected.html 卡死。
+  useEffect(() => {
+    if (!showVnc || !id) return;
+    const onMsg = (ev: MessageEvent) => {
+      if (ev.origin !== window.location.origin) return;
+      if (ev.source !== frameRef.current?.contentWindow) return;
+      if (ev.data?.action === 'idle_session_timeout') {
+        recoverFromFatal('桌面空闲超时断开，自动重连');
+      }
+    };
+    window.addEventListener('message', onMsg);
+    return () => window.removeEventListener('message', onMsg);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [showVnc, id]);
 
   // 更快的致命崩溃捕获：直接监听同源 iframe window 的 'error'（KasmVNC 报 Uncaught 时同步触发，比 3s 轮询快），
   // 但仅在延迟复核确认致命错误浮层真的弹出后才重连——排除良性报错，杜绝误重载。
@@ -1364,16 +1436,19 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
 
   const sendImeText = async () => {
     const t = imeText;
-    if (!t.trim() || !id) return;
+    if (!t.trim() || !id || imeSending) return;
     setImeSending(true);
     try {
       noteTyped(clip.current, t);
-      await api.typeInInstance(id, t);
+      // verify=true：容器侧通过 X11 画面核验 Ctrl+V 是否真正贴进了文本框；
+      // 未聚焦文本框时后端返回 422（not_pasted / no_focus），这里不发回车也不清空输入框，文字完整保留。
+      await api.typeInInstance(id, t, { verify: true });
       // 打完补一个回车把消息发出去（issue #81）；可由「自动回车」开关关掉（issue #125），
       // 关掉时只把文字填进应用输入框，发不发由用户自己按。焦点【始终留在本输入条】。
       // 切勿在转发模式把焦点切回虚拟机——那等于开了"无感输入"，用户接着打的拼音会以原始 keysym 直灌微信
       // 输入框（出现 "nniih'h你好啊" 这种串码）。下一条仍在本条用本机输入法安全地打。
       if (autoEnter) await api.keyInInstance(id, 'Return');
+      lastSentTextRef.current = t;
       setImeText('');
     } catch (e: any) {
       toast(e?.message || '发送失败：请确认实例已「升级实例」（镜像含 xclip/xdotool）', 'error');
@@ -1678,10 +1753,36 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
               setFrameLoaded(true);
               setFrameGen((g) => g + 1); // iframe 页内换文档时也要重挂监听（见 frameGen 定义处）
               if (superseded) return;
+              const doc = frameRef.current?.contentDocument;
+              // KasmVNC 在空闲超时或收到 graceful disconnect 时会把 iframe 跳转到 disconnected.html，
+              // 该页面没有 noVNC_* 状态类、不会自动重连；检测到后立刻走自愈（先查是否被别处接管，未接管则自动重连）。
+              if (isDisconnectedPage(doc)) {
+                recoverFromFatal('桌面会话已断开（KasmVNC disconnected.html）');
+                return;
+              }
               if (id) api.clientLog(id, 'iframe 已加载（noVNC 页面就绪，开始连 VNC）');
               setTimeout(() => {
                 focusFrame(); // 加载完把键盘焦点交给 VNC
                 injectVncStyle(); // 让原生控制条在深色背景下可见
+                // 同步把 KasmVNC 运行时 idle timeout 拉长到 1 年；先补一个对应 <option>，
+                // 避免 KasmVNC 的 forceSetting -> saveSetting 因下拉框里没有该选项而把 localStorage 写回 10 分钟。
+                try {
+                  const d = frameRef.current?.contentDocument;
+                  const sel = d?.getElementById('noVNC_setting_idle_disconnect') as HTMLSelectElement | null;
+                  const val = String(VNC_IDLE_DISCONNECT_MIN);
+                  if (sel && !Array.from(sel.options).some((o) => o.value === val)) {
+                    const opt = d!.createElement('option');
+                    opt.value = val;
+                    opt.textContent = val;
+                    sel.appendChild(opt);
+                  }
+                  frameRef.current?.contentWindow?.postMessage(
+                    { action: 'set_idle_timeout', value: VNC_IDLE_DISCONNECT_MIN * 60 },
+                    window.location.origin,
+                  );
+                } catch {
+                  /* ignore */
+                }
                 // 无感输入模式的键盘钩子由单独的 effect（依赖 inputMode/frameLoaded）安装，不在此处；
                 // 转发模式则 enable_ime=false，直接打字走纯 keysym（英文/数字正常），中文用底部输入条。
               }, 500);
@@ -1950,9 +2051,33 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                   value={imeText}
                   disabled={readOnly}
                   onChange={(e) => setImeText(e.target.value)}
+                  onCompositionStart={() => {
+                    imeComposingRef.current = true;
+                    imeJustEndedRef.current = false;
+                    if (imeJustEndedTimer.current !== null) {
+                      window.clearTimeout(imeJustEndedTimer.current);
+                      imeJustEndedTimer.current = null;
+                    }
+                  }}
+                  onCompositionEnd={() => {
+                    imeComposingRef.current = false;
+                    imeJustEndedRef.current = true;
+                    if (imeJustEndedTimer.current !== null) window.clearTimeout(imeJustEndedTimer.current);
+                    imeJustEndedTimer.current = window.setTimeout(() => {
+                      imeJustEndedRef.current = false;
+                      imeJustEndedTimer.current = null;
+                    }, 0);
+                  }}
                   onKeyDown={(e) => {
                     void beat();
+                    if (e.key === 'ArrowUp' && !imeText && lastSentTextRef.current && !imeComposingRef.current) {
+                      e.preventDefault();
+                      setImeText(lastSentTextRef.current);
+                      return;
+                    }
                     if (e.key === 'Enter' && !e.shiftKey) {
+                      // 中文输入法里输入英文后按回车确认上屏，不能误触发发送
+                      if (isImeEnterEvent(e.nativeEvent, imeComposingRef.current, imeJustEndedRef.current)) return;
                       e.preventDefault();
                       sendImeText();
                     }
@@ -1967,7 +2092,7 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                           ? '中文输入，回车发送'
                           : '中文输入，回车填入'
                         : autoEnter
-                          ? '中文输入这里 → 回车直接发送到应用（先点好应用的输入框）。Shift+回车换行。'
+                          ? '中文输入这里 → 回车直接发送到应用（未选中输入框时会自动保留文字）。Shift+回车换行。'
                           : '中文输入这里 → 回车只把文字填进应用输入框，不自动发送（发送由你按）。Shift+回车换行。'
                   }
                   rows={1}
