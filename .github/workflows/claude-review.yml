@@ -74,4 +74,10 @@ jobs:
         env:
           EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
         run: |
-          jq -r '.[] | select(.type == "result") | .permission_denials[]? | "::warning::denied \(.tool_name): \(.tool_input | tostring | .[0:300])"' "$EXEC_FILE" || true
+          jq -r '
+            ([.[] | select(.type == "assistant") | .message.content[]? | select(.type == "tool_use")
+              | {key: .id, value: "\(.name) \(.input | tostring | .[0:300])"}] | from_entries) as $uses
+            | .[] | select(.type == "user") | .message.content[]?
+            | select(.type == "tool_result" and .is_error == true and ((.content | tostring) | test("permission"; "i")))
+            | "::warning::denied \($uses[.tool_use_id] // .tool_use_id)"
+          ' "$EXEC_FILE" || true
