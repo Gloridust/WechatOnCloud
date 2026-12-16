@@ -58,6 +58,7 @@ jobs:
           node-version: 22
 
       - uses: anthropics/claude-code-action@v1
+        id: claude
         if: steps.budget.outputs.skip != 'true'
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
@@ -79,3 +80,10 @@ jobs:
             --model claude-opus-5-5
             --max-turns 60
             --allowedTools "Edit,MultiEdit,Write,Read,Glob,Grep,Bash(git:*),Bash(gh pr view:*),Bash(gh pr diff:*),Bash(gh pr comment:*),Bash(gh run view:*),Bash(npm ci:*),Bash(npx tsc:*),Bash(npm run build:*),Bash(bash -n:*),mcp__github_ci__get_ci_status,mcp__github_ci__get_workflow_run_details,mcp__github_ci__download_job_log"
+
+      - name: Report denied tool calls
+        if: always() && steps.claude.outputs.execution_file != ''
+        env:
+          EXEC_FILE: ${{ steps.claude.outputs.execution_file }}
+        run: |
+          jq -r '.[] | select(.type == "result") | .permission_denials[]? | "::warning::denied \(.tool_name): \(.tool_input | tostring | .[0:300])"' "$EXEC_FILE" || true
