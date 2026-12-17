@@ -2,6 +2,7 @@
 # 面板端到端回归（doc/dev/发布门禁.md §4 与历次修复的可执行版本，本地与 CI 共用）。
 # 用一个临时面板 + 一个 Chromium 实例，经面板 HTTP 接口走用户会走的路径，验证：
 #   部署约束（日志上限、实例网络隔离）、桌面反代（含 #179 大 cookie）、上传、取回图片、
+#   实例内输入代理（中文 / 按键按序送达、无焦点拒绝、大 PNG 粘贴）、
 #   重启时应用正常退出、WOC_DATA_ROOT 填错时明确报错（#133）、删除实例清理数据卷。
 # 用法：scripts/gate/panel-e2e.sh <面板镜像> <实例镜像>
 # 不会碰已有的面板和实例：容器、网络、数据卷都用 woc-e2e 前缀，结束时清掉。
@@ -125,6 +126,74 @@ sleep 1
 curl -s -b "$JAR" -o "$WORK/got.png" "$U/api/instances/$ID/clipboard-image"
 cmp -s "$WORK/t.png" "$WORK/got.png" && note "取回的图片与原图逐字节一致" || bad "取回的图片与原图不一致"
 
+# --- 实例内输入代理（woc-agent）：经面板接口打中文、按键、粘贴，按顺序进到应用里 ---
+# 另开一个 Chromium 窗口，里面一个文本框，内容实时写进窗口标题（标题 = E2E:<字数>:<JSON>），从标题读回来比对。
+cat > "$WORK/input.html" <<'HTML'
+<!doctype html><meta charset="utf-8"><title>E2E:0:""</title>
+<textarea id="t" autofocus style="width:90vw;height:80vh"></textarea>
+<script>const t=document.getElementById('t');setInterval(()=>{document.title='E2E:'+t.value.length+':'+JSON.stringify(t.value)},100);t.focus();</script>
+HTML
+docker cp -q "$WORK/input.html" "$C:/tmp/e2e-input.html"
+docker exec "$C" chmod 644 /tmp/e2e-input.html
+docker exec -d -u abc "$C" sh -c 'DISPLAY=:1 chromium --no-sandbox --disable-gpu --user-data-dir=/tmp/e2e-input-profile --no-first-run --app=file:///tmp/e2e-input.html >/dev/null 2>&1'
+title() { docker exec -u abc "$C" sh -c 'DISPLAY=:1 xdotool search --name "^E2E:" getwindowname %@ 2>/dev/null | head -1'; }
+for _ in $(seq 1 30); do [ -n "$(title)" ] && break; sleep 1; done
+sleep 2
+r1=$(api -d '{"text":"你好，世界"}' "$U/api/instances/$ID/type")
+r2=$(api -d '{"key":"Return"}' "$U/api/instances/$ID/key")
+r3=$(api -d '{"text":"第二行 abc123"}' "$U/api/instances/$ID/type")
+sleep 1
+got=$(title)
+want='E2E:16:"你好，世界\n第二行 abc123"'
+[ "$got" = "$want" ] && note "经面板打字 / 回车按顺序进到应用（$got）" || bad "打字结果不对：期望 $want，实际 $got（$r1 $r2 $r3）"
+case "$r1" in *'"consumed":true'*) note "打字返回 consumed=true（应用取走了文字）" ;; *) bad "打字应返回 consumed=true，实际：$r1" ;; esac
+docker exec "$C" sh -c 'pgrep -f "^/tmp/woc-agent-[0-9a-f]+ --stdio" >/dev/null' && note "实例里运行着 woc-agent" || bad "实例里没有 woc-agent 进程"
+grep -q '输入代理已就绪' "$WORK/data/logs/$ID.log" 2>/dev/null && note "实例日志记录了输入代理就绪" || bad "实例日志里没有「输入代理已就绪」"
+# 大于 1MB 的 PNG：经 agent 粘贴不会卡死剪贴板，任何实例都放行原图（#165）
+python3 - "$WORK/big.png" <<'PY'
+import os, struct, sys, zlib
+w = h = 700
+raw = b''.join(b'\0' + os.urandom(w * 3) for _ in range(h))
+ck = lambda t, d: struct.pack('>I', len(d)) + t + d + struct.pack('>I', zlib.crc32(t + d) & 0xffffffff)
+open(sys.argv[1], 'wb').write(b'\x89PNG\r\n\x1a\n' + ck(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0)) + ck(b'IDAT', zlib.compress(raw)) + ck(b'IEND', b''))
+PY
+code=$(curl -s -b "$JAR" -o "$WORK/paste.json" -w '%{http_code}' -H 'content-type: application/octet-stream' --data-binary @"$WORK/big.png" "$U/api/instances/$ID/paste-image?type=image/png")
+[ "$code" = 200 ] && note "粘贴 $(( $(stat -c %s "$WORK/big.png") / 1024 ))KB 的 PNG 成功" || bad "粘贴大 PNG 应成功，实际：$code $(cat "$WORK/paste.json")"
+n=$(docker exec -u abc "$C" sh -c 'DISPLAY=:1 timeout 5 xclip -o -selection clipboard -t image/png | wc -c')
+[ "$n" = "$(stat -c %s "$WORK/big.png")" ] && note "应用能从剪贴板完整取到这张图（$n 字节，分段传输）" || bad "从剪贴板取图应得 $(stat -c %s "$WORK/big.png") 字节，实际：$n"
+r=$(api -d '{"text":"图片之后还能打字"}' "$U/api/instances/$ID/type")
+sleep 1
+case "$r$(title)" in *'"ok":true'*图片之后还能打字*) note "粘贴大图后打字照常" ;; *) bad "粘贴大图后打字失败：$r $(title)" ;; esac
+# agent 进程意外退出：下一次输入照常送达（当次退回旧路径或重新拉起 agent），之后 agent 回来
+docker exec "$C" pkill -f '^/tmp/woc-agent-[0-9a-f]+ --stdio'
+sleep 1
+r=$(api -d '{"text":"杀掉之后"}' "$U/api/instances/$ID/type")
+sleep 1
+case "$r$(title)" in *'"ok":true'*杀掉之后*) note "agent 被杀后输入照常送达" ;; *) bad "agent 被杀后输入失败：$r $(title)" ;; esac
+docker exec "$C" sh -c 'pgrep -f "^/tmp/woc-agent-[0-9a-f]+ --stdio" >/dev/null' && note "agent 已重新拉起" || bad "agent 被杀后没有重新拉起"
+# 没有键盘焦点（应用窗口都收起来了）：转发输入条要求有焦点时应拒绝（422 no_focus），文字不丢（#201）。
+# 制造这个状态：关掉测试窗口、把其余窗口最小化。实例的 autostart 有个看守每 2 秒把最小化的窗口重新激活
+# （桌面没有任务栏，防止窗口找不回来），检查期间先把它暂停（SIGSTOP），查完恢复；匹配 openbox/autostart
+# 结尾的那几个 sh，别碰 openbox 本身（它的命令行里也有 autostart）。
+docker exec "$C" pkill -STOP -f 'openbox/[a]utostart$'
+nofocus=$(docker exec -u abc "$C" sh -c '
+  export DISPLAY=:1
+  pkill -f "e2e-input-[p]rofile"   # [p]：别匹配到这个 sh 自己的命令行
+  for _ in 1 2 3 4 5 6 7 8 9 10; do xdotool search --name "^E2E:" >/dev/null 2>&1 || break; sleep 0.5; done
+  for _ in 1 2 3 4 5; do
+    for w in $(xdotool search --onlyvisible --class chromium); do timeout 5 xdotool windowminimize --sync "$w"; done
+    sleep 0.5
+    [ "$(xdotool getwindowfocus getwindowname 2>/dev/null || echo none)" = Openbox ] && break
+  done
+  xdotool getwindowfocus getwindowname 2>/dev/null || echo none' 2>/dev/null)
+if [ "$nofocus" = Openbox ] || [ "$nofocus" = none ]; then
+  code=$(curl -s -b "$JAR" -o "$WORK/nofocus.json" -w '%{http_code}' -H 'content-type: application/json' -d '{"text":"不该丢","requireFocus":true}' "$U/api/instances/$ID/type")
+  [ "$code" = 422 ] && grep -q no_focus "$WORK/nofocus.json" && note "没有焦点时 requireFocus 打字返回 422 no_focus" || bad "没有焦点时应 422 no_focus，实际：$code $(cat "$WORK/nofocus.json")"
+else
+  bad "没能制造出无焦点状态（焦点在「$nofocus」），无焦点检查没有跑"
+fi
+docker exec "$C" pkill -CONT -f 'openbox/[a]utostart$'
+
 # --- 重启实例：旧容器里的应用正常退出，而不是被 SIGKILL 或随 Xvnc 消失而崩溃 ---
 # 应用退出得快时，「先停 Xvnc 再等应用」这种错也可能碰巧不出事。为了让检查是确定的：发重启前先冻结 Chromium，
 # 等面板写下上一容器的日志快照（紧接着就停容器）后再过 1.5 秒才放开，模拟它退出得慢。正确的实现会等它退完
@@ -161,6 +230,15 @@ code=$(cat "$WORK/restart.code")
 case "$seen" in *Normal*|*SessionEnded*) note "重启时 Chromium 正常退出（$seen）" ;; *) bad "重启时 Chromium 没有正常退出（exit_type:$seen）" ;; esac
 if wait_running "$ID" 90; then note "重启后实例重新运行"; else bad "重启后实例没有运行"; fi
 docker exec "$C" test -f /config/Desktop/e2e-up.bin && note "重启后数据还在" || bad "重启后数据丢了"
+# 重启后是新容器：面板要对新容器重新拉起 agent（旧会话随旧容器结束）
+r=""
+for _ in $(seq 1 30); do
+  r=$(api -d '{"text":"x"}' "$U/api/instances/$ID/type")
+  case "$r" in *'"ok":true'*) break ;; esac
+  sleep 1
+done
+case "$r" in *'"ok":true'*) ;; *) bad "重启后打字失败：$r" ;; esac
+docker exec "$C" sh -c 'pgrep -f "^/tmp/woc-agent-[0-9a-f]+ --stdio" >/dev/null' && note "重启后对新容器重新拉起了 agent" || bad "重启后新容器里没有 agent"
 
 # --- 删除实例并清除数据：容器和数据卷都清掉 ---
 code=$(act -X DELETE "$U/api/admin/instances/$ID?purge=1")

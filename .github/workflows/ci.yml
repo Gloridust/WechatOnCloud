@@ -39,6 +39,18 @@ jobs:
       - name: Shell syntax
         run: |
           for f in docker/*.sh docker/autostart scripts/*.sh scripts/gate/*.sh; do bash -n "$f" || exit 1; done
+      # 实例内输入代理 woc-agent（panel/agent，Go）：格式、静态检查、单元测试（帧编解码、按键解析、键表查找）。
+      # 版本与 panel/Dockerfile 的构建阶段一致；连 X 的部分由 gate 的面板端到端在真实实例里验
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.2'
+          cache-dependency-path: panel/agent/go.sum
+      - name: Agent gofmt + vet + test
+        working-directory: panel/agent
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "::error::需要 gofmt：$unformatted"; exit 1; fi
+          go vet ./... && go test ./...
 
   gate:
     # 两个架构都在原生 runner 上跑（arm64 NAS 用户不少，此前 arm64 只在发版时构建、从没运行过）
