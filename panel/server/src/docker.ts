@@ -10,6 +10,7 @@ import Docker from 'dockerode';
 import { tarArchive, tarEntry, tarFileStream, tarSingleFile, openTarStream, scanArchive, sniffArchive } from './tar.js';
 import { instanceAppType, getDesktopDark, type Instance } from './store.js';
 import { describeHostCpu, describeHostMemPolicy, summarizeMinidump } from './crash-diag.js';
+import { agentCall, agentEnabled, agentStatus, closeAgent, isUserFacing, type AgentReply } from './agent.js';
 
 // 实例镜像引用。版本耦合（架构守则 R1）：面板与实例镜像同一 release 同步出包、按同版本号
 // 互相验证——正式版面板把 :latest 改写为与自身相同的版本 tag（如 1.4.1），保证
@@ -825,6 +826,7 @@ async function runInstanceNow(inst: Instance, opts?: { keepImage?: boolean }): P
     try {
       // 删除前先把旧容器最后日志快照进持久日志，否则随容器删除就看不到"上次为何停/崩"。
       await snapshotContainerLog(inst, '容器重建（重启/升级/自愈），保留上一容器最后日志');
+      closeAgent(inst.id, '容器重建');
       await stopGracefully(existing);
       await existing.remove({ force: true });
     } catch {
@@ -1101,6 +1103,7 @@ async function stopGracefully(c: Docker.Container): Promise<void> {
 
 // 停止实例容器（保留容器与数据卷，可再启动）。
 export async function stopInstance(inst: Instance): Promise<void> {
+  closeAgent(inst.id, '实例停止');
   try {
     await docker.getContainer(inst.containerName).stop({ t: STOP_GRACE_SEC } as any);
     appendInstanceLog(inst.id, '容器已停止');
@@ -1110,6 +1113,7 @@ export async function stopInstance(inst: Instance): Promise<void> {
 }
 
 export async function removeInstance(inst: Instance, purgeVolume: boolean): Promise<void> {
+  closeAgent(inst.id, '实例删除');
   try {
     const c = docker.getContainer(inst.containerName);
     if (!purgeVolume) await stopGracefully(c); // 数据卷还要留着用：让应用把数据写完再走
@@ -1874,7 +1878,8 @@ export async function buildDiagnostics(instances: Instance[], sinceMs: number, m
       c += ` · AppArmor=${info.AppArmorProfile || '无'} · 特权=${hc.Privileged ? '是' : '否'} · IPC=${hc.IpcMode || '?'}`;
       c += ` · 内存上限=${hc.Memory ? gib(hc.Memory) : '不限'} · pids上限=${hc.PidsLimit && hc.PidsLimit > 0 ? hc.PidsLimit : '不限'}\n`;
       const devs = (hc.Devices || []).map((d: any) => d.PathOnHost).filter(Boolean);
-      c += `设备: ${devs.join(', ') || '无'}${hc.CapAdd?.length ? ` · CapAdd=${hc.CapAdd.join(',')}` : ''}\n\n`;
+      c += `设备: ${devs.join(', ') || '无'}${hc.CapAdd?.length ? ` · CapAdd=${hc.CapAdd.join(',')}` : ''}\n`;
+      c += `输入代理（woc-agent）: ${agentStatus(inst.id)}\n\n`;
     } catch (e: any) {
       c += `===== 容器状态 =====\n无法读取（容器可能未创建/已删除）：${e?.message || e}\n\n`;
     }
@@ -2257,9 +2262,56 @@ function scheduleClipRestore(inst: Instance): void {
   clipTimers.set(inst.id, t);
 }
 
-// 通过 xdotool 在实例容器内输入文字（绕过 VNC keysym 限制，解决中文 IME 吞字问题）。
-// 用 base64 传递文本避免 shell 转义问题，xclip 写入剪贴板后 xdotool 模拟 Ctrl+V 粘贴；剪贴板打完归还（见上）。
-export async function typeInInstance(inst: Instance, text: string): Promise<void> {
+// ---------- 优先走实例内输入代理 woc-agent（见 agent.ts） ----------
+// 打字 / 按键 / 粘贴 / 取图先交给 agent：一条常驻的有序通道，没有每次 docker exec 的开销，剪贴板由它自己持有、
+// 正确处理分段传输（不再和 Xvnc 一起卡死）。agent 用不了（面板镜像里没有、拉不起来、X 出错）就退回下面的旧路径，
+// 行为与以前完全一样。「没有焦点」「剪贴板里没图」这类是给用户的结果，直接抛出，不退回旧路径重做。
+const agentFallbackLogged = new Map<string, number>();
+// 请求已经发给 agent、却等不到回应（连接中断 / 超时）：操作可能已经做完了，不能退回旧路径再做一遍
+// （那样字会打两遍、图会贴两张）。只读的操作（取图）照常退回。
+const AGENT_UNCERTAIN = '与实例内输入代理的连接中断，这次输入可能已经送达、也可能没有：请先看一眼应用里，再决定要不要重发';
+async function viaAgent(
+  inst: Instance,
+  op: string,
+  fields: Record<string, unknown>,
+  opts: { payload?: Buffer; timeoutMs?: number; readOnly?: boolean } = {},
+): Promise<AgentReply | undefined> {
+  if (!agentEnabled()) return undefined;
+  // 旧路径刚打过字、还没把用户的剪贴板还回去（1 秒内从旧路径切到 agent 才会有）：先还，再交给 agent，
+  // 否则旧路径的定时归还会在 agent 粘贴的半中间改掉剪贴板
+  if (cancelClipRestore(inst.id)) await restoreClipboard(inst);
+  try {
+    return (await agentCall(inst, op, fields, opts.payload, opts.timeoutMs)) ?? undefined;
+  } catch (e: any) {
+    if (isUserFacing(e)) throw Object.assign(new Error(e.message), { code: e.code });
+    if (!opts.readOnly && (e?.code === 'lost' || e?.code === 'timeout')) {
+      appendInstanceLog(inst.id, `[agent] ${op} 没等到回应（${e?.message || e}），结果未知，不重做`);
+      throw Object.assign(new Error(AGENT_UNCERTAIN), { code: 'uncertain' });
+    }
+    const key = `${inst.id}|${op}`;
+    if (Date.now() - (agentFallbackLogged.get(key) || 0) > 60_000) {
+      agentFallbackLogged.set(key, Date.now());
+      appendInstanceLog(inst.id, `[agent] ${op} 失败（${e?.message || e}），改走旧路径`);
+    }
+    return undefined;
+  }
+}
+
+// 打字：把文字送进应用当前的输入框（绕过 VNC keysym 限制，解决中文 IME 吞字问题）。
+// requireFocus：应用窗口没有键盘焦点就不送、报 no_focus（转发输入条用，#201：文字不会凭空消失）。
+// 返回 consumed：应用有没有来取这段文字（agent 才知道；false = 焦点处没有能粘贴的地方，文字没进去）。
+// 旧路径：用 base64 传递文本避免 shell 转义问题，xclip 写入剪贴板后 xdotool 模拟 Ctrl+V 粘贴；剪贴板打完归还（见上）。
+export async function typeInInstance(inst: Instance, text: string, opts: { requireFocus?: boolean } = {}): Promise<{ consumed?: boolean }> {
+  // 转发输入条（requireFocus）多等一会儿应用来取：取走了立刻返回，只有真没人取才等满 2 秒；
+  // 免得应用一时卡顿、取得慢被误判成「没进去」（那样文字会留在输入条、不补回车）
+  const fields = { text, requireFocus: !!opts.requireFocus, ...(opts.requireFocus ? { waitMs: 2000 } : {}) };
+  const r = await viaAgent(inst, 'type', fields, { timeoutMs: 8000 });
+  if (r) return { consumed: typeof r.head.consumed === 'boolean' ? r.head.consumed : undefined };
+  await typeInInstanceLegacy(inst, text);
+  return {};
+}
+
+async function typeInInstanceLegacy(inst: Instance, text: string): Promise<void> {
   const b64 = Buffer.from(text, 'utf8').toString('base64');
   const cmd = [
     ...X_PRELUDE,
@@ -2284,6 +2336,7 @@ export async function typeInInstance(inst: Instance, text: string): Promise<void
 // 局域网 http 下浏览器不同步剪贴板）。与打字不同，这是用户有意换内容，贴完文字就留在容器剪贴板里。
 // 文字可能很长，经文件传入（单个命令行参数有 128KB 上限）。
 export async function pasteTextInInstance(inst: Instance, text: string): Promise<void> {
+  if (await viaAgent(inst, 'paste-text', { text }, { timeoutMs: 10_000 })) return;
   const name = `woc-paste-${Date.now()}.txt`;
   await withClipLock(inst.id, async () => {
     cancelClipRestore(inst.id);
@@ -2346,9 +2399,11 @@ export async function instanceAcceptsLargePng(inst: Instance): Promise<boolean> 
   }
 }
 
+// allowLargePng 只约束旧路径（xclip）：agent 各请求独立应答、分段传输不收完就放弃，大 PNG 不会把剪贴板卡死，任何实例都放行。
 export async function pasteImageInInstance(inst: Instance, mime: string, content: Buffer, allowLargePng = false): Promise<void> {
   const ext = PASTE_IMAGE_TYPES[mime];
   if (!ext) throw new Error('不支持的图片类型');
+  if (await viaAgent(inst, 'paste-image', { mime }, { payload: content, timeoutMs: 20_000 })) return;
   if (mime === 'image/png' && content.length > PASTE_IMAGE_PNG_MAX && !allowLargePng) throw new Error(PASTE_IMAGE_PNG_TOO_BIG);
   const name = `woc-paste-${Date.now()}.${ext}`;
   await withClipLock(inst.id, async () => {
@@ -2387,7 +2442,14 @@ export async function pasteImageInInstance(inst: Instance, mime: string, content
 // 只读、不按键。打字借用的剪贴板若还没归还，先归还再读，否则读到的是刚打的字而不是用户复制的图。
 // execCapture 按 utf8 收 stdout，二进制会被破坏，故在容器内 base64 后再传出。
 export const CLIPBOARD_IMAGE_MAX = 64 * 1024 * 1024;
+const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 export async function readClipboardImage(inst: Instance): Promise<Buffer> {
+  const r = await viaAgent(inst, 'clipboard-image', { max: CLIPBOARD_IMAGE_MAX + 1 }, { timeoutMs: 20_000, readOnly: true });
+  if (r) {
+    if (r.payload.length > CLIPBOARD_IMAGE_MAX) throw new Error('图片超过 64 MiB');
+    if (r.payload.length < 8 || !r.payload.subarray(0, 8).equals(PNG_SIG)) throw new Error('读取到的剪贴板图片无效');
+    return r.payload;
+  }
   return withClipLock(inst.id, async () => {
     if (cancelClipRestore(inst.id)) await restoreClipboard(inst);
     const cmd = [
@@ -2397,7 +2459,6 @@ export async function readClipboardImage(inst: Instance): Promise<Buffer> {
     ].join('\n');
     const content = Buffer.from((await execCapture(inst, ['bash', '-c', cmd])).trim(), 'base64');
     if (content.length > CLIPBOARD_IMAGE_MAX) throw new Error('图片超过 64 MiB');
-    const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
     if (content.length < 8 || !content.subarray(0, 8).equals(PNG_SIG)) throw new Error('读取到的剪贴板图片无效');
     return content;
   });
@@ -2409,6 +2470,8 @@ export async function readClipboardImage(inst: Instance): Promise<Buffer> {
 // 只允许字母 / 下划线 / 固定修饰键名与 "+"，杜绝 shell 注入。
 export async function keyInInstance(inst: Instance, key: string): Promise<void> {
   if (!/^(?:(?:ctrl|shift|alt|super)\+){0,3}[A-Za-z_]{1,20}$/.test(key)) throw new Error('按键名不合法');
+  // agent 按 Ctrl+V 前也会先把打字借用的剪贴板还回去；键表里没有的键（unmapped_key）退回 xdotool，它会临时改键表
+  if (await viaAgent(inst, 'key', { key }, { timeoutMs: 4000 })) return;
   const cmd = [
     'set -e',
     'display="${DISPLAY:-}"',

@@ -38,6 +38,8 @@ services:
       - WOC_WATCHDOG_HEALTH_FAILS=${WOC_WATCHDOG_HEALTH_FAILS:-0}
       # 桌面连接 / 页面反复无应答（KasmVNC 卡死）时自动重启实例；设 0 只断开并记日志、不自动重启
       - WOC_STUCK_HEAL=${WOC_STUCK_HEAL:-1}
+      # 实例内输入代理（打字 / 按键 / 粘贴走它，更快、按顺序、大图不卡剪贴板）；设 0 退回旧的逐次 docker exec 方式
+      - WOC_AGENT=${WOC_AGENT:-1}
       # 设备伪装：os-release 伪装成 deepin（默认开，=0 关恢复 Debian）。详见 .env.example / doc/设备伪装.md。
       - WOC_SPOOF_OS=${WOC_SPOOF_OS:-1}
       # 登录会话时长（天，默认 30）。会话已落盘持久化：面板重启/自更新不再踢人。调小更安全、调大更省事。
