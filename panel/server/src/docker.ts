@@ -15,10 +15,11 @@ import { describeHostCpu, describeHostMemPolicy, summarizeMinidump } from './cra
 // 互相验证——正式版面板把 :latest 改写为与自身相同的版本 tag（如 1.4.1），保证
 // 「面板 vX 管的实例镜像也是 vX」，杜绝旧面板拉到新实例镜像（或反之）产生未验证组合。
 // 用户在 env 显式指定了非 latest tag（自行锁版）则完全尊重；开发版面板（dev-*）保持 latest。
+// 预发布版（如 1.8.0-beta.1）同样按自身版本耦合：同一次发版也出了同名的实例镜像 tag，而 :latest 仍是上一个正式版。
 function resolveWechatImage(): string {
   const raw = process.env.WOC_WECHAT_IMAGE || 'ghcr.io/gloridust/wechat-on-cloud:latest';
   const ver = (process.env.WOC_VERSION || '').trim().replace(/^v/, '');
-  if (!/^\d+\.\d+\.\d+$/.test(ver)) return raw; // 开发版/未知版本 → 保持原样
+  if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(ver)) return raw; // 开发版/未知版本 → 保持原样
   const noDigest = raw.split('@')[0];
   const m = noDigest.match(/^(.*):([^/:]+)$/);
   if (m && m[2] !== 'latest') return raw; // 用户显式锁了别的 tag → 尊重

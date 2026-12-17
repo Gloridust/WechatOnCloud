@@ -24,21 +24,42 @@ function imageOwner(): string {
 }
 const PANEL_REPO = process.env.WOC_PANEL_REPO || 'woc-panel';
 
-function parseSemver(s: string): [number, number, number] | null {
-  const m = /^v?(\d+)\.(\d+)\.(\d+)$/.exec(s.trim());
-  return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+// 语义化版本：x.y.z，可带预发布后缀（x.y.z-beta.1）。预发布版（beta / rc）只发给主动尝鲜的人：
+// 正式版面板的「检查更新」完全看不到它们，只有本身就是预发布版的面板才会把更新的预发布版当作可升级目标。
+export type Semver = { major: number; minor: number; patch: number; pre: string[] };
+export function parseSemver(s: string): Semver | null {
+  const m = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/.exec(s.trim());
+  return m ? { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), pre: m[4] ? m[4].split('.') : [] } : null;
 }
-function cmpSemver(a: [number, number, number], b: [number, number, number]): number {
-  return a[0] - b[0] || a[1] - b[1] || a[2] - b[2];
+// 按 semver 2.0 的优先级比较：先比 x.y.z；同号时预发布版低于正式版；预发布标识逐段比（纯数字按数值、低于字母段）。
+export function cmpSemver(a: Semver, b: Semver): number {
+  const d = a.major - b.major || a.minor - b.minor || a.patch - b.patch;
+  if (d) return d;
+  if (!a.pre.length || !b.pre.length) return (a.pre.length ? -1 : 0) + (b.pre.length ? 1 : 0);
+  for (let i = 0; i < Math.max(a.pre.length, b.pre.length); i++) {
+    const x = a.pre[i];
+    const y = b.pre[i];
+    if (x === undefined) return -1;
+    if (y === undefined) return 1;
+    const nx = /^\d+$/.test(x);
+    const ny = /^\d+$/.test(y);
+    if (nx && ny) {
+      if (Number(x) !== Number(y)) return Number(x) - Number(y);
+    } else if (nx !== ny) return nx ? -1 : 1;
+    else if (x !== y) return x < y ? -1 : 1;
+  }
+  return 0;
 }
-// 从一堆标签里挑出最大的 x.y.z（忽略 latest / x / x.y 等非完整语义化标签）。
-function maxSemver(tags: string[]): string | null {
-  let best: [number, number, number] | null = null;
+const fmtSemver = (v: Semver) => `${v.major}.${v.minor}.${v.patch}${v.pre.length ? '-' + v.pre.join('.') : ''}`;
+// 从一堆标签里挑出最大的完整版本号（忽略 latest / x / x.y 等别名）。includePre=false 时跳过预发布版。
+export function maxSemver(tags: string[], includePre: boolean): string | null {
+  let best: Semver | null = null;
   for (const t of tags) {
     const v = parseSemver(t);
-    if (v && (!best || cmpSemver(v, best) > 0)) best = v;
+    if (!v || (v.pre.length && !includePre)) continue;
+    if (!best || cmpSemver(v, best) > 0) best = v;
   }
-  return best ? `${best[0]}.${best[1]}.${best[2]}` : null;
+  return best ? fmtSemver(best) : null;
 }
 
 async function getJson(url: string, headers: Record<string, string>, timeoutMs: number): Promise<any> {
@@ -65,8 +86,11 @@ async function ghcrTags(owner: string): Promise<string[]> {
   return Array.isArray(d?.tags) ? d.tags.map((t: any) => String(t)) : [];
 }
 
-// 当前是否为"开发版"（非正式 vX.Y.Z，如本地/自构建的 dev-<sha>）。开发版允许一键"升级到正式版"。
-const IS_DEV = !parseSemver(CURRENT_VERSION);
+// 当前是否为"开发版"（不是 vX.Y.Z 或 vX.Y.Z-预发布，如本地/自构建的 dev-<sha>）。开发版允许一键"升级到正式版"。
+const CURRENT_SEMVER = parseSemver(CURRENT_VERSION);
+const IS_DEV = !CURRENT_SEMVER;
+// 当前是预发布版（beta / rc）：更新检查也把更新的预发布版算作可升级目标，正式版面板则只看正式版。
+const IS_PRERELEASE = !!CURRENT_SEMVER?.pre.length;
 
 let cache: VersionInfo = { current: CURRENT_VERSION, latest: null, hasUpdate: false, isDev: IS_DEV, checkedAt: 0, source: null, error: null };
 let inflight: Promise<VersionInfo> | null = null;
@@ -91,10 +115,10 @@ export function checkForUpdate(): Promise<VersionInfo> {
       tags.push(...ghcr.value);
       sources.push('ghcr');
     }
-    const latestBare = maxSemver(tags);
-    const cur = parseSemver(CURRENT_VERSION);
+    const latestBare = maxSemver(tags, IS_PRERELEASE);
+    const cur = CURRENT_SEMVER;
     const latestV = latestBare ? parseSemver(latestBare) : null;
-    // 正式版：仅当 latest > current 才算有更新；开发版：查到任一正式版即可"升级到正式版"。
+    // 正式版 / 预发布版：仅当 latest > current 才算有更新；开发版：查到任一正式版即可"升级到正式版"。
     const hasUpdate = IS_DEV ? !!latestV : !!(latestV && cur && cmpSemver(latestV, cur) > 0);
     cache = {
       current: CURRENT_VERSION,
