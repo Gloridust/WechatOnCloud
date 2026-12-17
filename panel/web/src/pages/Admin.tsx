@@ -192,7 +192,7 @@ function AboutSection({ isAdmin }: { isAdmin: boolean }) {
     try {
       const r = await api.checkUpdate();
       setInfo(r);
-      const rel = /^v?\d+\.\d+\.\d+$/.test(r.current);
+      const rel = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(r.current);
       if (r.error) toast('检查失败：' + r.error, 'error');
       else if (r.hasUpdate) toast(`发现新版本 ${r.latest}`, 'ok');
       else if (!rel) toast(`最新发布 ${r.latest ?? '未知'}（当前为开发版）`, 'ok');
@@ -1356,7 +1356,7 @@ function InstanceAdminCard({
   else if (installed) sub = wx.version ? `版本 ${wx.version}` : '已就绪';
   else sub = '还没安装';
 
-  const isImgRelease = !!inst.imageVersion && /^\d+\.\d+\.\d+$/.test(inst.imageVersion);
+  const isImgRelease = !!inst.imageVersion && /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(inst.imageVersion);
   const menuItems: RowMenuItem[] = [
     { group: '运维' },
     ...(!offline && profile.needsInstall
