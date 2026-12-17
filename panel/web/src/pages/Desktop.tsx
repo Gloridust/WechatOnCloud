@@ -636,6 +636,9 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
   };
   const [imeText, setImeText] = useState('');
   const [imeSending, setImeSending] = useState(false);
+  // 转发输入条发过的文字（只在内存里、按实例清空，最多 20 条）：输入条为空时 ↑ / ↓ 翻出来重发或改了再发（#201）
+  const imeHistory = useRef<string[]>([]);
+  const imeHistIdx = useRef(-1); // -1 = 不在翻历史
   const [uploading, setUploading] = useState(false);
   const [uploadPct, setUploadPct] = useState(''); // 进行中的上传进度文案（「37%」「(2/5) 80%」）
   const uploadQueue = useRef<File[]>([]);
@@ -688,6 +691,8 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     setShowClip(false);
     setClipText('');
     setImeText('');
+    imeHistory.current = [];
+    imeHistIdx.current = -1;
     setProbing(true);
     setSuperseded(null); // 被接管是按实例算的：换到别的实例先照常连，回来时轮询会再次发现
     recovering.current = false;
@@ -1368,18 +1373,46 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
     setImeSending(true);
     try {
       noteTyped(clip.current, t);
-      await api.typeInInstance(id, t);
+      // requireFocus：应用窗口没有键盘焦点时面板直接拒绝（no_focus），文字留在本条，不再凭空消失（#201）
+      const r = await api.typeInInstance(id, t, { requireFocus: true });
+      if (r?.consumed === false) {
+        // 应用窗口有焦点，但没有来取这段文字（没点中输入框）：文字留在本条，也不补回车——回车会落到别处
+        toast(`文字没进到${appLabel}的输入框，已留在这里：先在${appLabel}里点一下输入框，再发送`, 'error');
+        return;
+      }
       // 打完补一个回车把消息发出去（issue #81）；可由「自动回车」开关关掉（issue #125），
       // 关掉时只把文字填进应用输入框，发不发由用户自己按。焦点【始终留在本输入条】。
       // 切勿在转发模式把焦点切回虚拟机——那等于开了"无感输入"，用户接着打的拼音会以原始 keysym 直灌微信
       // 输入框（出现 "nniih'h你好啊" 这种串码）。下一条仍在本条用本机输入法安全地打。
       if (autoEnter) await api.keyInInstance(id, 'Return');
+      const h = imeHistory.current;
+      if (h[h.length - 1] !== t) h.push(t);
+      if (h.length > 20) h.shift();
+      imeHistIdx.current = -1;
       setImeText('');
     } catch (e: any) {
-      toast(e?.message || '发送失败：请确认实例已「升级实例」（镜像含 xclip/xdotool）', 'error');
+      if (e?.code === 'no_focus') toast(`${appLabel}的窗口没有键盘焦点，文字没发出去、已留在这里：先在${appLabel}里点一下输入框`, 'error');
+      else toast(e?.message || '发送失败：请确认实例已「升级实例」（镜像含 xclip/xdotool）', 'error');
     } finally {
       setImeSending(false);
     }
+  };
+
+  // 输入条的方向键翻历史：只在输入条为空、或正显示着一条历史时接管，编辑多行文字时方向键照常移动光标
+  const browseImeHistory = (dir: -1 | 1): boolean => {
+    const h = imeHistory.current;
+    const i0 = imeHistIdx.current;
+    if (!h.length || (i0 < 0 && imeText !== '') || (i0 < 0 && dir > 0)) return false;
+    const i = i0 < 0 ? h.length - 1 : i0 + dir;
+    if (i < 0) return true; // 已是最早的一条
+    if (i >= h.length) {
+      imeHistIdx.current = -1;
+      setImeText('');
+      return true;
+    }
+    imeHistIdx.current = i;
+    setImeText(h[i]);
+    return true;
   };
 
   // 读取容器（微信侧）当前剪贴板内容到本框，便于把容器内复制的文字带回本地
@@ -1949,12 +1982,20 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                   className="iv-imebar-input"
                   value={imeText}
                   disabled={readOnly}
-                  onChange={(e) => setImeText(e.target.value)}
+                  onChange={(e) => {
+                    imeHistIdx.current = -1; // 改过的历史当新的一条
+                    setImeText(e.target.value);
+                  }}
                   onKeyDown={(e) => {
                     void beat();
+                    // 输入法还在合成（拼音 / 英文候选）时的回车是「上屏」，不是发送（#201）。
+                    // Safari 上提交合成的那次回车 isComposing 已是 false，只能靠 keyCode 229 认出来。
+                    if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                     if (e.key === 'Enter' && !e.shiftKey) {
                       e.preventDefault();
                       sendImeText();
+                    } else if ((e.key === 'ArrowUp' || e.key === 'ArrowDown') && !e.shiftKey && !e.altKey && !e.ctrlKey && !e.metaKey) {
+                      if (browseImeHistory(e.key === 'ArrowUp' ? -1 : 1)) e.preventDefault();
                     }
                   }}
                   placeholder={
@@ -1967,8 +2008,8 @@ export default function InstanceView({ onOpenMenu }: { onOpenMenu: () => void })
                           ? '中文输入，回车发送'
                           : '中文输入，回车填入'
                         : autoEnter
-                          ? '中文输入这里 → 回车直接发送到应用（先点好应用的输入框）。Shift+回车换行。'
-                          : '中文输入这里 → 回车只把文字填进应用输入框，不自动发送（发送由你按）。Shift+回车换行。'
+                          ? '中文输入这里 → 回车直接发送到应用（先点好应用的输入框）。Shift+回车换行，↑ 取回上一条。'
+                          : '中文输入这里 → 回车只把文字填进应用输入框，不自动发送（发送由你按）。Shift+回车换行，↑ 取回上一条。'
                   }
                   rows={1}
                 />
