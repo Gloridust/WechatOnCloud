@@ -2267,21 +2267,27 @@ function scheduleClipRestore(inst: Instance): void {
 // 正确处理分段传输（不再和 Xvnc 一起卡死）。agent 用不了（面板镜像里没有、拉不起来、X 出错）就退回下面的旧路径，
 // 行为与以前完全一样。「没有焦点」「剪贴板里没图」这类是给用户的结果，直接抛出，不退回旧路径重做。
 const agentFallbackLogged = new Map<string, number>();
+// 请求已经发给 agent、却等不到回应（连接中断 / 超时）：操作可能已经做完了，不能退回旧路径再做一遍
+// （那样字会打两遍、图会贴两张）。只读的操作（取图）照常退回。
+const AGENT_UNCERTAIN = '与实例内输入代理的连接中断，这次输入可能已经送达、也可能没有：请先看一眼应用里，再决定要不要重发';
 async function viaAgent(
   inst: Instance,
   op: string,
   fields: Record<string, unknown>,
-  payload?: Buffer,
-  timeoutMs?: number,
+  opts: { payload?: Buffer; timeoutMs?: number; readOnly?: boolean } = {},
 ): Promise<AgentReply | undefined> {
   if (!agentEnabled()) return undefined;
   // 旧路径刚打过字、还没把用户的剪贴板还回去（1 秒内从旧路径切到 agent 才会有）：先还，再交给 agent，
   // 否则旧路径的定时归还会在 agent 粘贴的半中间改掉剪贴板
   if (cancelClipRestore(inst.id)) await restoreClipboard(inst);
   try {
-    return (await agentCall(inst, op, fields, payload, timeoutMs)) ?? undefined;
+    return (await agentCall(inst, op, fields, opts.payload, opts.timeoutMs)) ?? undefined;
   } catch (e: any) {
     if (isUserFacing(e)) throw Object.assign(new Error(e.message), { code: e.code });
+    if (!opts.readOnly && (e?.code === 'lost' || e?.code === 'timeout')) {
+      appendInstanceLog(inst.id, `[agent] ${op} 没等到回应（${e?.message || e}），结果未知，不重做`);
+      throw Object.assign(new Error(AGENT_UNCERTAIN), { code: 'uncertain' });
+    }
     const key = `${inst.id}|${op}`;
     if (Date.now() - (agentFallbackLogged.get(key) || 0) > 60_000) {
       agentFallbackLogged.set(key, Date.now());
@@ -2299,7 +2305,7 @@ export async function typeInInstance(inst: Instance, text: string, opts: { requi
   // 转发输入条（requireFocus）多等一会儿应用来取：取走了立刻返回，只有真没人取才等满 2 秒；
   // 免得应用一时卡顿、取得慢被误判成「没进去」（那样文字会留在输入条、不补回车）
   const fields = { text, requireFocus: !!opts.requireFocus, ...(opts.requireFocus ? { waitMs: 2000 } : {}) };
-  const r = await viaAgent(inst, 'type', fields, undefined, 8000);
+  const r = await viaAgent(inst, 'type', fields, { timeoutMs: 8000 });
   if (r) return { consumed: typeof r.head.consumed === 'boolean' ? r.head.consumed : undefined };
   await typeInInstanceLegacy(inst, text);
   return {};
@@ -2330,7 +2336,7 @@ async function typeInInstanceLegacy(inst: Instance, text: string): Promise<void>
 // 局域网 http 下浏览器不同步剪贴板）。与打字不同，这是用户有意换内容，贴完文字就留在容器剪贴板里。
 // 文字可能很长，经文件传入（单个命令行参数有 128KB 上限）。
 export async function pasteTextInInstance(inst: Instance, text: string): Promise<void> {
-  if (await viaAgent(inst, 'paste-text', { text }, undefined, 10_000)) return;
+  if (await viaAgent(inst, 'paste-text', { text }, { timeoutMs: 10_000 })) return;
   const name = `woc-paste-${Date.now()}.txt`;
   await withClipLock(inst.id, async () => {
     cancelClipRestore(inst.id);
@@ -2397,7 +2403,7 @@ export async function instanceAcceptsLargePng(inst: Instance): Promise<boolean> 
 export async function pasteImageInInstance(inst: Instance, mime: string, content: Buffer, allowLargePng = false): Promise<void> {
   const ext = PASTE_IMAGE_TYPES[mime];
   if (!ext) throw new Error('不支持的图片类型');
-  if (await viaAgent(inst, 'paste-image', { mime }, content, 20_000)) return;
+  if (await viaAgent(inst, 'paste-image', { mime }, { payload: content, timeoutMs: 20_000 })) return;
   if (mime === 'image/png' && content.length > PASTE_IMAGE_PNG_MAX && !allowLargePng) throw new Error(PASTE_IMAGE_PNG_TOO_BIG);
   const name = `woc-paste-${Date.now()}.${ext}`;
   await withClipLock(inst.id, async () => {
@@ -2438,7 +2444,7 @@ export async function pasteImageInInstance(inst: Instance, mime: string, content
 export const CLIPBOARD_IMAGE_MAX = 64 * 1024 * 1024;
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 export async function readClipboardImage(inst: Instance): Promise<Buffer> {
-  const r = await viaAgent(inst, 'clipboard-image', { max: CLIPBOARD_IMAGE_MAX + 1 }, undefined, 20_000);
+  const r = await viaAgent(inst, 'clipboard-image', { max: CLIPBOARD_IMAGE_MAX + 1 }, { timeoutMs: 20_000, readOnly: true });
   if (r) {
     if (r.payload.length > CLIPBOARD_IMAGE_MAX) throw new Error('图片超过 64 MiB');
     if (r.payload.length < 8 || !r.payload.subarray(0, 8).equals(PNG_SIG)) throw new Error('读取到的剪贴板图片无效');
@@ -2465,7 +2471,7 @@ export async function readClipboardImage(inst: Instance): Promise<Buffer> {
 export async function keyInInstance(inst: Instance, key: string): Promise<void> {
   if (!/^(?:(?:ctrl|shift|alt|super)\+){0,3}[A-Za-z_]{1,20}$/.test(key)) throw new Error('按键名不合法');
   // agent 按 Ctrl+V 前也会先把打字借用的剪贴板还回去；键表里没有的键（unmapped_key）退回 xdotool，它会临时改键表
-  if (await viaAgent(inst, 'key', { key }, undefined, 4000)) return;
+  if (await viaAgent(inst, 'key', { key }, { timeoutMs: 4000 })) return;
   const cmd = [
     'set -e',
     'display="${DISPLAY:-}"',

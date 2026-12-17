@@ -143,9 +143,10 @@ class Session {
   close(why: string): void {
     if (this.closed) return;
     this.closed = true;
+    // 已经发出去、还没等到回应的请求：agent 可能已经做完了（只是回应没回来），记为 lost——调用方不能当成没做而重做一遍
     for (const [, w] of this.pending) {
       clearTimeout(w.timer);
-      w.reject(new AgentError('closed', why));
+      w.reject(new AgentError('lost', why));
     }
     this.pending.clear();
     try {
@@ -178,7 +179,32 @@ async function execOnce(c: Docker.Container, cmd: string[], user: string): Promi
   });
 }
 
-async function startSession(inst: Instance): Promise<Session> {
+// 拉起有总时限：docker exec / putArchive 在容器卡住时可能一直不返回，不能让所有输入都挂在这里等（到点即退回旧路径）
+const START_TIMEOUT_MS = 15_000;
+function startSession(inst: Instance): Promise<Session> {
+  let timedOut = false;
+  const started = startSessionInner(inst, () => timedOut);
+  return new Promise<Session>((resolve, reject) => {
+    const t = setTimeout(() => {
+      timedOut = true;
+      reject(new AgentError('timeout', `${START_TIMEOUT_MS / 1000} 秒内没能启动`));
+    }, START_TIMEOUT_MS);
+    t.unref?.();
+    started.then(
+      (s) => {
+        clearTimeout(t);
+        if (timedOut) s.close('启动超时后才就绪，丢弃');
+        else resolve(s);
+      },
+      (e) => {
+        clearTimeout(t);
+        reject(e);
+      },
+    );
+  });
+}
+
+async function startSessionInner(inst: Instance, cancelled: () => boolean): Promise<Session> {
   const bin = agentBinary();
   if (!bin) throw new AgentError('unavailable', '面板镜像里没有 woc-agent');
   const c = docker.getContainer(inst.containerName);
@@ -193,6 +219,7 @@ async function startSession(inst: Instance): Promise<Session> {
   if (!probe.includes('present')) {
     await c.putArchive(tarSingleFile(name, bin.buf, 0o755), { path: '/tmp' });
   }
+  if (cancelled()) throw new AgentError('timeout', '启动超时');
   const exec = await c.exec({
     Cmd: [path, '--stdio'],
     AttachStdin: true,
