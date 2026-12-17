@@ -110,7 +110,11 @@ RUN set -eux; \
 
 ENV LANG=zh_CN.UTF-8 \
     LC_ALL=zh_CN.UTF-8 \
-    LIBGL_ALWAYS_SOFTWARE=1
+    LIBGL_ALWAYS_SOFTWARE=1 \
+    MALLOC_ARENA_MAX=2 \
+    MALLOC_TRIM_THRESHOLD_=131072 \
+    LP_NUM_THREADS=2 \
+    NO_AT_BRIDGE=1
 
 # 改 KasmVNC web 客户端（1.5.x 是 Vite 打包的 assets/ui-*.js，压缩过）：
 #  (1) 默认开启 IME 输入模式（面板加载前会按输入模式写好 enable_ime，这只管直接打开桌面页的情况）。
@@ -140,12 +144,23 @@ RUN chmod 755 /woc/woc-www-patch.sh && /woc/woc-www-patch.sh
 # 画面滚动 1 分钟 88→260 MiB；修复截至 1.5.2 仍只在 master）；历史上「两条 ws 并存把 Xvnc 卡死」也出在多连接。
 # 被断开的旧页面由面板挡住它的自动重连、提示「在这里继续使用」（panel/server/src/index.ts「单连接」），不会两边互踢。
 # 启动脚本来自 base 镜像：改完必须能 grep 到，否则构建直接失败，免得悄悄失效。
+# -RectThreads 2 代替 base 镜像的 -RectThreads 0（按宿主核心数自动开线程）：多核 NAS 上避免起大量编码线程与内存池，
+# 同时兼顾微信与 Chromium 桌面流畅度。
 RUN f=/etc/s6-overlay/s6-rc.d/svc-kasmvnc/run; \
     grep -q -- '-DLP_ClipTypes' "$f" || sed -i 's|/usr/local/bin/Xvnc \$DISPLAY \\|/usr/local/bin/Xvnc $DISPLAY -DLP_ClipTypes text/html \\|' "$f"; \
     sed -i 's/-AlwaysShared/-NeverShared/' "$f"; \
+    sed -i 's/-RectThreads 0/-RectThreads 2/' "$f"; \
     grep -q -- '/usr/local/bin/Xvnc \$DISPLAY -DLP_ClipTypes text/html \\' "$f"; \
     grep -q -- '-NeverShared \\' "$f"; \
-    ! grep -q -- '-AlwaysShared' "$f"
+    ! grep -q -- '-AlwaysShared' "$f"; \
+    grep -q -- '-RectThreads 2' "$f"; \
+    ! grep -q -- '-RectThreads 0' "$f"
+
+# 限制容器内 nginx 为单 worker（默认 auto 在多核宿主上会起与核数等量的空闲 worker，白占十几 MiB RSS）。
+RUN set -eux; \
+    f=/etc/nginx/nginx.conf; \
+    sed -i 's/^[[:space:]]*worker_processes[[:space:]]\+auto;/worker_processes 1;/' "$f"; \
+    grep -Eq '^[[:space:]]*worker_processes[[:space:]]+1;' "$f"
 
 # Openbox 默认把所有窗口强制最大化。微信小程序窗口（WeChatAppEx 进程，无 WM_CLASS）被拉成整屏后，
 # 小程序按 rpx 随窗口宽度等比放大，元件变得巨大（用电脑浏览器连也像手机缩放）。
