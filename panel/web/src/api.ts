@@ -260,7 +260,8 @@ async function req<T = any>(path: string, opts: RequestInit = {}): Promise<T> {
     if (res.status === 401 && !isAuthProbe && location.pathname !== '/login') {
       location.assign('/login');
     }
-    throw new Error((data as any).error || `请求失败 (${res.status})`);
+    // 带上状态码和面板给的原因码（如 no_focus），调用方据此区分「该提示用户」与「出错了」
+    throw Object.assign(new Error((data as any).error || `请求失败 (${res.status})`), { status: res.status, code: (data as any).code });
   }
   return data as T;
 }
@@ -472,8 +473,14 @@ export const api = {
     }),
   controlBeat: (id: string) => req<{ mine: boolean; holder: string }>(`/api/instances/${id}/control/beat`, { method: 'POST', headers: viewerHeader }),
   controlTake: (id: string) => req<{ mine: boolean; holder: string }>(`/api/instances/${id}/control/take`, { method: 'POST', headers: viewerHeader }),
-  typeInInstance: (id: string, text: string) =>
-    req(`/api/instances/${id}/type`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ text }) }),
+  // requireFocus：应用窗口没有键盘焦点就不送、报 422 no_focus（转发输入条用）。
+  // consumed：应用有没有取走这段文字（实例内输入代理才知道；false = 没点中输入框，文字没进去；undefined = 不知道）
+  typeInInstance: (id: string, text: string, opts: { requireFocus?: boolean } = {}) =>
+    req<{ ok: boolean; consumed?: boolean }>(`/api/instances/${id}/type`, {
+      method: 'POST',
+      headers: viewerHeader,
+      body: JSON.stringify({ text, ...(opts.requireFocus ? { requireFocus: true } : {}) }),
+    }),
   // 本机剪贴板文字粘进应用（粘贴桥判断本机比容器新时用；贴完留在容器剪贴板）
   pasteText: (id: string, text: string) =>
     req(`/api/instances/${id}/paste-text`, { method: 'POST', headers: viewerHeader, body: JSON.stringify({ text }) }),

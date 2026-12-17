@@ -17,6 +17,7 @@
 | `panel/server/src/store.ts` | 账号 / 实例登记（JSON 文件持久化）、密码、RBAC |
 | `panel/server/src/self-update.ts` | 面板自更新（updater 容器） |
 | `panel/server/src/{upload,tar}.ts` | 流式上传 / tar 打包（有内存上限，见 R3） |
+| `panel/agent/` + `panel/server/src/agent.ts` | 实例内输入代理 woc-agent（Go，随面板镜像发布、按需拷进实例经 docker exec 拉起）：打字 / 按键 / 粘贴 / 取图；拉不起来退回 docker.ts 里的 xdotool / xclip 旧路径 |
 | `panel/web/src/pages/Desktop.tsx` | 实例桌面页：noVNC iframe、无感输入、粘贴桥、接管、致命自愈 |
 | `panel/web/src/pages/Admin.tsx` | 管理页：实例 / 账号 / 设置 |
 | `docker/Dockerfile` + `docker/*.sh` | 实例镜像（KasmVNC 1.5.2 官方包、锚定版本的 Chromium、启动钩子、应用安装脚本） |
@@ -37,7 +38,8 @@
 ## 验证命令
 
 ```bash
-cd panel/server && npm ci && npx tsc --noEmit
+cd panel/server && npm ci && npx tsc --noEmit && npm test
+cd panel/agent && gofmt -l . && go vet ./... && go test ./...
 cd panel/web && npm ci && npx tsc --noEmit && npm run build
 for f in docker/*.sh docker/autostart scripts/*.sh scripts/gate/*.sh; do bash -n "$f"; done
 ```

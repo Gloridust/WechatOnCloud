@@ -24,12 +24,12 @@ const ownerField = (v: string | undefined): string => {
 const UID_FIELD = ownerField(process.env.PUID);
 const GID_FIELD = ownerField(process.env.PGID);
 
-function ustarHeader(name: string, size: number, type: string, mtime: number): Buffer {
+function ustarHeader(name: string, size: number, type: string, mtime: number, mode = 0o644): Buffer {
   const h = Buffer.alloc(BLOCK, 0);
   // 名字字段只有 100 字节：最多写 100 字节，且不写半个 UTF-8 字符（完整名字另放 PAX 头）。
   // 此前不限长度直接写，超长中文名会一路写进后面的 linkname / uname 字段，文件名也被截成半个字。
   h.write(name, 0, 100, 'utf8');
-  h.write('0000644\0', 100); // mode
+  h.write(mode.toString(8).padStart(7, '0') + '\0', 100); // mode
   h.write(UID_FIELD, 108);
   h.write(GID_FIELD, 116);
   h.write((size > MAX_OCTAL_SIZE ? 0 : size).toString(8).padStart(11, '0') + '\0', 124);
@@ -55,24 +55,24 @@ function paxRecord(key: string, value: string): string {
 }
 
 // 一个普通文件的头部；名字超过 100 字节或文件超过 8 GiB 时前面加一个 PAX 扩展头（docker 用的 Go archive/tar 支持）
-export function tarFileHeader(name: string, size: number, mtime = Math.floor(Date.now() / 1000)): Buffer {
+export function tarFileHeader(name: string, size: number, mtime = Math.floor(Date.now() / 1000), mode = 0o644): Buffer {
   const records: string[] = [];
   if (Buffer.byteLength(name, 'utf8') > 100) records.push(paxRecord('path', name));
   if (size > MAX_OCTAL_SIZE) records.push(paxRecord('size', String(size)));
-  const head = ustarHeader(name, size, '0', mtime);
+  const head = ustarHeader(name, size, '0', mtime, mode);
   if (!records.length) return head;
   const pax = Buffer.from(records.join(''), 'utf8');
   return Buffer.concat([ustarHeader('././@PaxHeader', pax.length, 'x', mtime), pax, pad512(pax.length), head]);
 }
 
 // 单个文件的 entry（头部 + 内容 + 对齐填充），不含结尾块
-export function tarEntry(name: string, content: Buffer): Buffer {
-  return Buffer.concat([tarFileHeader(name, content.length), content, pad512(content.length)]);
+export function tarEntry(name: string, content: Buffer, mode = 0o644): Buffer {
+  return Buffer.concat([tarFileHeader(name, content.length, undefined, mode), content, pad512(content.length)]);
 }
 
-// 只含一个小文件的完整 tar（壁纸、字体、粘贴的文字 / 图片这类几十 MB 以内的）
-export function tarSingleFile(name: string, content: Buffer): Buffer {
-  return Buffer.concat([tarEntry(name, content), END_OF_ARCHIVE]);
+// 只含一个小文件的完整 tar（壁纸、字体、粘贴的文字 / 图片这类几十 MB 以内的；mode 给可执行文件用，如 woc-agent）
+export function tarSingleFile(name: string, content: Buffer, mode = 0o644): Buffer {
+  return Buffer.concat([tarEntry(name, content, mode), END_OF_ARCHIVE]);
 }
 
 export function tarArchive(entries: Buffer[]): Buffer {

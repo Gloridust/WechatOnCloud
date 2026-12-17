@@ -124,6 +124,7 @@ import {
 } from './host-guard.js';
 import { CURRENT_VERSION, versionInfo, ensureChecked, checkForUpdate, startUpdateChecker } from './version.js';
 import { triggerSelfUpdate } from './self-update.js';
+import { agentEnabled } from './agent.js';
 import { GiB, MiB, readBody, receiveFile, spoolUpload, cleanSpoolDir, type Spooled } from './upload.js';
 import { appendInstanceLog, readInstanceLog, appendPanelLog, readPanelLog, pruneOldLogs, filterSince, rangeToMs, DIAG_RANGES } from './logs.js';
 
@@ -1165,14 +1166,16 @@ app.post('/api/instances/:id/type', async (req, reply) => {
   if (!u) return;
   const id = (req.params as any).id;
   if (!userCanAccess(u, id)) return reply.code(403).send({ error: '无权访问该实例' });
-  const { text } = (req.body as any) ?? {};
+  const { text, requireFocus } = (req.body as any) ?? {};
   if (!text || typeof text !== 'string' || text.length > 500) return reply.code(400).send({ error: '文字为空或过长' });
   const busy = claimControl(u, id, req);
   if (busy) return reply.code(409).send(busy);
   try {
-    await typeInInstance(findInstance(id)!, text);
-    return { ok: true };
+    // consumed：应用有没有来取这段文字（仅实例内输入代理能判断；false = 应用里没选中输入框，文字没进去，#201）
+    const { consumed } = await typeInInstance(findInstance(id)!, text, { requireFocus: requireFocus === true });
+    return { ok: true, consumed };
   } catch (e: any) {
+    if (e?.code === 'no_focus') return reply.code(422).send({ error: e.message, code: 'no_focus' });
     return reply.code(500).send({ error: e?.message || '输入失败' });
   }
 });
@@ -1192,16 +1195,19 @@ app.post('/api/instances/:id/paste-image', async (req, reply) => {
   const mime = String((req.query as any)?.type || '').toLowerCase();
   // PNG 超过 1MB 会卡死【旧】实例的容器剪贴板（见 docker.ts PASTE_IMAGE_PNG_MAX）。已修复的实例（新镜像）放行原图；
   // 旧实例照声明长度当场拒收（不必把整张图收进内存），并回 code=png_too_big，前端据此压缩后重试
+  // 实例内输入代理（woc-agent）能用时任何实例都放行原图（它不会卡死剪贴板）；万一临时退回旧路径而图又太大，
+  // pasteImageInInstance 照旧拒绝并回 png_too_big，前端压缩后重试
   const isPng = mime === 'image/png';
-  const largeOk = isPng && (await instanceAcceptsLargePng(inst));
+  const legacyLargeOk = isPng && (await instanceAcceptsLargePng(inst));
+  const largeOk = isPng && (legacyLargeOk || agentEnabled());
   const limit = isPng && !largeOk ? PASTE_IMAGE_PNG_MAX : 64 * MiB;
   try {
     const body = await readBody(req, limit);
     if (!body.length) return reply.code(400).send({ error: '空图片' });
-    await pasteImageInInstance(inst, mime, body, largeOk);
+    await pasteImageInInstance(inst, mime, body, legacyLargeOk);
     return { ok: true };
   } catch (e: any) {
-    if (isPng && !largeOk && (Number(e?.statusCode) === 413 || e?.message === PASTE_IMAGE_PNG_TOO_BIG)) {
+    if (isPng && ((!largeOk && Number(e?.statusCode) === 413) || e?.message === PASTE_IMAGE_PNG_TOO_BIG)) {
       return reply.code(413).send({ error: PASTE_IMAGE_PNG_TOO_BIG, code: 'png_too_big' });
     }
     // 粘贴前确认剪贴板读不出这张图（仍会卡住）：同样让前端压缩重试

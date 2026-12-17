@@ -2,7 +2,7 @@ name: ci
 
 # PR 与 main / pre-release 推送时的回归检查（发版另走 release.yml）。
 # 此前 PR 上没有任何自动检查，1.6.0 的 #175 回归（升级 KasmVNC 后桌面卡在蓝色背景）就是发出去后才被用户发现的。
-#   check：面板前后端类型检查 + 前端构建（面板镜像里后端由 tsx 直接运行，不做类型检查，类型错误只能在这里拦）
+#   check：面板前后端类型检查 + 后端单元测试（src/**/*.test.ts）+ 前端构建（面板镜像里后端由 tsx 直接运行，不做类型检查，类型错误只能在这里拦）
 #   gate ：构建面板和实例镜像（amd64 / arm64 各一份），跑发布门禁的实例镜像探针、面板端到端回归、
 #          WOC_DATA_ROOT 模拟 Docker Desktop 回归（scripts/gate/）
 on:
@@ -30,15 +30,27 @@ jobs:
           cache-dependency-path: |
             panel/server/package-lock.json
             panel/web/package-lock.json
-      - name: Server typecheck
+      - name: Server typecheck + unit tests
         working-directory: panel/server
-        run: npm ci && npx tsc --noEmit
+        run: npm ci && npx tsc --noEmit && npm test
       - name: Web typecheck + build
         working-directory: panel/web
         run: npm ci && npx tsc --noEmit && npm run build
       - name: Shell syntax
         run: |
           for f in docker/*.sh docker/autostart scripts/*.sh scripts/gate/*.sh; do bash -n "$f" || exit 1; done
+      # 实例内输入代理 woc-agent（panel/agent，Go）：格式、静态检查、单元测试（帧编解码、按键解析、键表查找）。
+      # 版本与 panel/Dockerfile 的构建阶段一致；连 X 的部分由 gate 的面板端到端在真实实例里验
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.2'
+          cache-dependency-path: panel/agent/go.sum
+      - name: Agent gofmt + vet + test
+        working-directory: panel/agent
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then echo "::error::需要 gofmt：$unformatted"; exit 1; fi
+          go vet ./... && go test ./...
 
   gate:
     # 两个架构都在原生 runner 上跑（arm64 NAS 用户不少，此前 arm64 只在发版时构建、从没运行过）

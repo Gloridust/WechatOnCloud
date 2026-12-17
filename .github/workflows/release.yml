@@ -2,6 +2,9 @@ name: release
 
 # 推送 vX.Y.Z 标签或发布 Release 时，构建并推送多架构镜像（GHCR + 可选 Docker Hub）。
 # workflow_dispatch 可手动触发（只打 latest），用于验证流水线本身。
+# 预发布版（标签 vX.Y.Z-beta.N / -rc.N，GitHub 上勾「预发布」）只推完整版本号这一个 tag：
+# metadata-action 对预发布版本来就不生成 X.Y / X 别名，latest 这里也显式排除——
+# 用 :latest 的人和正式版面板的「检查更新」都不会碰到它，想试的人在 .env 里写 WOC_VERSION=X.Y.Z-beta.N。
 #
 # 关键（v1.4.3 之后重写）：改用【原生 arm64 runner】分架构构建，不再用 QEMU 模拟。
 # 教训：QEMU 下 arm64 的 apt-get update 会 OOM（getline: Cannot allocate memory），
@@ -115,7 +118,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
 
       # ── 按 digest 推送到 GHCR（不打 tag）。同一内容跨仓库 digest 相同，merge 时再复制到 Docker Hub ──
       - name: Build and push by digest
@@ -198,7 +201,7 @@ jobs:
             type=semver,pattern={{major}}.{{minor}}
             type=semver,pattern={{major}}
             type=raw,value=latest,enable={{is_default_branch}}
-            type=raw,value=latest,enable=${{ github.event_name == 'release' }}
+            type=raw,value=latest,enable=${{ github.event_name == 'release' && !github.event.release.prerelease }}
 
       # 从两个 arch 的 digest（都在 GHCR）合成多架构 manifest，一条命令打上所有 tag（含 Docker Hub，
       # imagetools 会把 blob 从 GHCR 复制到 Docker Hub）。
