@@ -2669,7 +2669,9 @@ select.input {
 .sb-stxt.st-off,
 .sb-stxt.st-busy,
 .sb-stxt.st-warn,
-.sb-stxt.st-fail {
+.sb-stxt.st-fail,
+.sb-stxt.st-login,
+.sb-stxt.st-logout {
   background: none;
 }
 .sb-stxt.st-on {
@@ -2679,6 +2681,21 @@ select.input {
   color: var(--muted);
 }
 .sb-stxt.st-fail {
+  color: var(--danger);
+}
+/* 微信登录态：已登录=蓝点「登录」，未登录=红点「未登录」 */
+.st-login {
+  background: var(--info-dot);
+  color: var(--info);
+}
+.st-logout {
+  background: var(--danger-fill);
+  color: var(--danger);
+}
+.sb-stxt.st-login {
+  color: var(--info);
+}
+.sb-stxt.st-logout {
   color: var(--danger);
 }
 .sb-footer {

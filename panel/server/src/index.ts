@@ -30,6 +30,9 @@ import {
   removeInstance as removeInstanceRecord,
   renameInstance,
   setInstanceIcon,
+  autoFriendOf,
+  setInstanceAutoFriend,
+  instanceAppType,
   setInstanceUsers,
   setInstanceCreateError,
   publicInstance,
@@ -68,6 +71,10 @@ import {
   instanceImageVersion,
   triggerWechat,
   wechatStatus,
+  wechatLoginState,
+  autoFriendAvailable,
+  syncAutoFriendConfig,
+  readAutoFriendLog,
   instanceTarget,
   uploadToInstance,
   listInstanceFiles,
@@ -500,14 +507,17 @@ app.get('/api/instances', async (req, reply) => {
   const visible = userInstances(u);
   const out = await Promise.all(
     visible.map(async (inst) => {
-      const [runtime, wx, imageVersion] = await Promise.all([
+      const wx = await wechatStatus(inst);
+      const [runtime, imageVersion, loginState] = await Promise.all([
         instanceRuntime(inst),
-        wechatStatus(inst),
         instanceImageVersion(inst), // 实例镜像版本（CI label；自构建为短 id）——让用户能自查"到底跑的哪版"
+        instanceAppType(inst) === 'wechat' && wx.installed
+          ? wechatLoginState(inst)
+          : Promise.resolve('logged_out' as const),
       ]);
       // 只下发 publicInstance：此前直接展开整条记录，连 kasm 凭据（store 里注明「永不下发前端」）和创建失败的原始报错也带给了浏览器
       const provision = provisionView(inst, runtime, u.role === 'admin');
-      return { ...publicInstance(inst), runtime, wechat: wx, imageVersion, ...(provision ? { provision } : {}) };
+      return { ...publicInstance(inst), runtime, wechat: wx, imageVersion, loginState, ...(provision ? { provision } : {}) };
     }),
   );
   return { instances: out };
@@ -533,6 +543,7 @@ function startProvision(inst: Instance, what: '创建' | '重试创建'): void {
     try {
       await runInstance(inst);
       setInstanceCreateError(inst.id, null);
+      await syncAutoFriendIfEnabled(inst, true);
       appendPanelLog('INFO', `${what}实例「${inst.name}」(id=${inst.id}) 成功`);
     } catch (e: any) {
       const d = describeProvisionError(e);
@@ -556,6 +567,27 @@ function provisionView(inst: Instance, runtime: string, admin: boolean) {
   if (!inst.createError || runtime !== 'missing') return null;
   // 原因里可能带镜像源地址、宿主路径等部署细节：只给管理员看，子账号只知道「创建失败、请联系管理员」
   return { state: 'failed' as const, at: inst.createErrorAt, ...(admin ? { error: inst.createError, hint: inst.createErrorHint } : {}) };
+}
+
+// 仅对开启自动通过好友的微信实例同步配置/控制权状态（5s 节流，避免心跳触发 exec 风暴）。
+// 有人在桌面页查看或持有控制权时 busy=true，实例内守护暂停一切键鼠动作，避免打架。
+const lastBusySync = new Map<string, number>();
+function autoFriendBusy(instId: string): boolean {
+  const now = Date.now();
+  const h = controlHolders.get(instId);
+  return !!(h && now - h.at <= CONTROL_TTL) || ((currentViewers.get(instId)?.sockets.size ?? 0) > 0);
+}
+async function syncAutoFriendIfEnabled(inst: Instance, force = false): Promise<void> {
+  const cfg = autoFriendOf(inst);
+  if (!cfg.enabled || instanceAppType(inst) !== 'wechat') return;
+  const now = Date.now();
+  if (!force && now - (lastBusySync.get(inst.id) ?? 0) < 5000) return;
+  lastBusySync.set(inst.id, now);
+  try {
+    await syncAutoFriendConfig(inst, cfg, autoFriendBusy(inst.id));
+  } catch (e: any) {
+    appendInstanceLog(inst.id, `[auto-friend] 同步配置失败：${e?.message || e}`);
+  }
 }
 
 // 用户自助「卡死自愈」：当客户端检测到 VNC 多次干净重连仍连不上（多半是实例 KasmVNC 的 ws 接收器卡死——
@@ -619,6 +651,15 @@ app.post('/api/admin/instances', async (req, reply) => {
     reuseVolumeName = reuseVolume;
   }
   const inst = createInstance(instName, admin.id, allowedUserIds, reuseVolumeName, type);
+  // 新建实例时可选启用自动通过好友（默认关闭；容器就绪后由 startProvision 下发配置）
+  if ((req.body as any)?.autoFriend) {
+    try {
+      setInstanceAutoFriend(inst.id, (req.body as any).autoFriend);
+    } catch (e: any) {
+      removeInstanceRecord(inst.id);
+      return reply.code(400).send({ error: e?.message || '自动通过好友配置不合法' });
+    }
+  }
   appendPanelLog(
     'INFO',
     `创建实例「${inst.name}」(${type}, id=${inst.id}) by ${admin.username}${reuseVolumeName ? ` · 复用卷 ${reuseVolumeName}` : ''} → 开始创建容器（镜像缺失会自动拉取，首次较慢）`,
@@ -797,6 +838,51 @@ app.post('/api/admin/instances/:id/icon', async (req, reply) => {
   }
 });
 
+// 查/改实例级「自动通过好友 + 自动欢迎 + 关键词拉群」配置（仅管理员，仅微信实例）。
+app.get('/api/admin/instances/:id/auto-friend', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  if (instanceAppType(inst) !== 'wechat') return reply.code(400).send({ error: '仅微信实例支持自动通过好友' });
+  const [available, log] = await Promise.all([
+    (await instanceRuntime(inst)) === 'running' ? autoFriendAvailable(inst) : Promise.resolve(false),
+    (await instanceRuntime(inst)) === 'running' ? readAutoFriendLog(inst) : Promise.resolve(''),
+  ]);
+  return { config: autoFriendOf(inst), available, log };
+});
+app.put('/api/admin/instances/:id/auto-friend', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  let config;
+  try {
+    config = setInstanceAutoFriend(inst.id, (req.body as any) ?? {});
+  } catch (e: any) {
+    return reply.code(400).send({ error: e?.message || '配置不合法' });
+  }
+  // 容器没运行时只保存配置，启动后自动同步；运行中立即下发并启停守护进程。
+  let available = false;
+  if ((await instanceRuntime(inst)) === 'running') {
+    available = await autoFriendAvailable(inst);
+    if (available) {
+      try {
+        await syncAutoFriendConfig(inst, config, autoFriendBusy(inst.id));
+      } catch (e: any) {
+        return reply.code(400).send({ error: e?.message || '下发配置到实例失败' });
+      }
+    } else if (config.enabled) {
+      return reply.code(400).send({ error: '实例镜像不支持自动通过好友，请先在管理页「升级实例」' });
+    }
+  }
+  return { config, available };
+});
+app.get('/api/admin/instances/:id/auto-friend/log', async (req, reply) => {
+  if (!requireAdmin(req, reply)) return;
+  const inst = findInstance((req.params as any).id);
+  if (!inst) return reply.code(404).send({ error: '实例不存在' });
+  return { log: (await instanceRuntime(inst)) === 'running' ? await readAutoFriendLog(inst) : '' };
+});
+
 // 启动实例容器（仅管理员）：容器停止或被删后，一键拉起（不重建数据卷）。
 app.post('/api/admin/instances/:id/start', async (req, reply) => {
   if (!requireAdmin(req, reply)) return;
@@ -811,6 +897,7 @@ app.post('/api/admin/instances/:id/start', async (req, reply) => {
   }
   try {
     await ensureRunning(inst);
+    await syncAutoFriendIfEnabled(inst, true);
     appendPanelLog('INFO', `启动实例「${inst.name}」(id=${inst.id})`);
     return { ok: true };
   } catch (e: any) {
@@ -842,6 +929,7 @@ app.post('/api/admin/instances/:id/restart', async (req, reply) => {
   try {
     appendPanelLog('INFO', `重启实例「${inst.name}」(id=${inst.id})`);
     await runInstance(inst, { keepImage: true }); // 重启必须幂等：沿用当前镜像，换镜像只走显式「升级」
+    await syncAutoFriendIfEnabled(inst, true);
     return { ok: true };
   } catch (e: any) {
     appendPanelLog('ERROR', `重启实例「${inst.name}」(id=${inst.id}) 失败：${e?.message || e}`);
@@ -1055,6 +1143,7 @@ app.post('/api/instances/:id/control/beat', async (req, reply) => {
   const h = controlHolders.get(id);
   if (!h || now - h.at > CONTROL_TTL || h.userId === u.id) {
     controlHolders.set(id, { userId: u.id, username: u.username, at: now });
+    void syncAutoFriendIfEnabled(findInstance(id)!);
     return { mine: true, holder: u.username };
   }
   return { mine: false, holder: h.username };
@@ -1082,6 +1171,7 @@ app.post('/api/instances/:id/control/take', async (req, reply) => {
   const sup = supersededBy(id, viewerOf(req));
   if (sup) return reply.code(409).send(supersededBusy(sup));
   controlHolders.set(id, { userId: u.id, username: u.username, at: Date.now() });
+  void syncAutoFriendIfEnabled(findInstance(id)!);
   return { mine: true, holder: u.username };
 });
 
@@ -1140,7 +1230,11 @@ function attachViewer(instId: string, viewer: string, u: User, device: string, s
   }
   const c = cur;
   c.sockets.add(socket);
-  socket.once('close', () => c.sockets.delete(socket));
+  void syncAutoFriendIfEnabled(findInstance(instId)!);
+  socket.once('close', () => {
+    c.sockets.delete(socket);
+    void syncAutoFriendIfEnabled(findInstance(instId)!);
+  });
 }
 
 // 输入类接口（/type、/key、/paste-text、/paste-image）同样受控制权约束：此前只在前端盖只读遮罩，只读的一方

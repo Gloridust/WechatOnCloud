@@ -18,6 +18,13 @@ APP_TYPE="${WOC_APP_TYPE:-wechat}"
 . /woc/app-defs.sh
 woc_app_def "$APP_TYPE"
 
+# 微信 4.x 是 Qt 应用：需显式开启无障碍，AT-SPI 树才会注册控件（登录态检测、自动通过好友用）。
+# 其它应用不受影响。
+if [ "$APP_TYPE" = "wechat" ]; then
+    export QT_ACCESSIBILITY=1
+    export GTK_MODULES=gail:atk-bridge
+fi
+
 # 深色模式（实例环境 WOC_DARK=1 时；由面板顶栏主题开关持久化、经容器环境下发，改后需重启实例生效）。
 # 仅浏览器(Chromium)：加 --force-dark-mode 让其 UI + 网页走深色——这是极简容器里实测唯一稳的办法。
 # 微信：内核虽是 Chromium 但不吃命令行参数，也不订阅桌面 portal 的 color-scheme 信号（实测 portal 方案在

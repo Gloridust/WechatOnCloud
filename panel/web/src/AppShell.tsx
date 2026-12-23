@@ -60,7 +60,15 @@ export function statusOf(inst: InstanceWithStatus): { cls: string; text: string 
   const offline = inst.runtime !== 'running';
   if (offline) return { cls: 'st-off', text: inst.runtime === 'missing' ? '未创建' : '已停止' };
   if (BUSY.includes(inst.wechat.phase)) return { cls: 'st-busy', text: '处理中' };
-  if (inst.wechat.installed) return { cls: 'st-on', text: '在线' };
+  if (inst.wechat.installed) {
+    // 微信实例按真实登录态显示：已登录=蓝点「登录」，未登录=红点「未登录」
+    if ((inst.appType ?? 'wechat') === 'wechat') {
+      return inst.loginState === 'logged_in'
+        ? { cls: 'st-login', text: '登录' }
+        : { cls: 'st-logout', text: '未登录' };
+    }
+    return { cls: 'st-on', text: '在线' };
+  }
   return { cls: 'st-warn', text: '待安装' };
 }
 
@@ -213,6 +221,7 @@ function Sidebar({ collapsed, onToggleCollapsed }: { collapsed: boolean; onToggl
                 <span className={'sb-dot ' + st.cls} />
               </span>
               {!collapsed && <span className="sb-label">{inst.name}</span>}
+              {!collapsed && <span className={'sb-stxt ' + st.cls}>{st.text}</span>}
               <span className="sr-only">{st.text}</span>
             </button>
           );
@@ -341,7 +350,7 @@ function HomeView({ onOpenMenu, onChangePassword }: { onOpenMenu: () => void; on
   const { instances, loaded } = useInstances();
   const nav = useNavigate();
   const isAdmin = user?.role === 'admin';
-  const online = instances.filter((i) => statusOf(i).cls === 'st-on').length;
+  const online = instances.filter((i) => ['st-on', 'st-login'].includes(statusOf(i).cls)).length;
 
   return (
     <div className="ws-page">
@@ -441,7 +450,7 @@ function HomeEntry({ no, inst, isAdmin }: { no: number; inst: InstanceWithStatus
   let detail = '';
   let failNote = '';
   let action: JSX.Element | null = null;
-  if (st.cls === 'st-on') {
+  if (st.cls === 'st-on' || st.cls === 'st-login' || st.cls === 'st-logout') {
     detail = wx.version ? `版本 ${wx.version}` : '';
     action = (
       <button className="btn btn-primary entry-btn" onClick={open}>
@@ -483,7 +492,10 @@ function HomeEntry({ no, inst, isAdmin }: { no: number; inst: InstanceWithStatus
       </button>
     ) : null;
   }
-  const stamp: Record<string, string> = { 'st-on': 'tag-on', 'st-busy': 'tag-busy', 'st-warn': 'tag-warn', 'st-off': 'tag-muted' };
+  const stamp: Record<string, string> = {
+    'st-on': 'tag-on', 'st-login': 'tag-busy', 'st-logout': 'tag-off',
+    'st-busy': 'tag-busy', 'st-warn': 'tag-warn', 'st-off': 'tag-muted', 'st-fail': 'tag-warn',
+  };
 
   return (
     <li className="entry">

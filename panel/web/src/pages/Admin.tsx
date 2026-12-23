@@ -286,6 +286,7 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
   const [securityInst, setSecurityInst] = useState<InstanceWithStatus | null>(null); // 安全（内存阈值）弹窗
   const [volumeInst, setVolumeInst] = useState<InstanceWithStatus | null>(null); // 数据卷管理弹窗
   const [iconInst, setIconInst] = useState<InstanceWithStatus | null>(null); // 图标编辑弹窗
+  const [autoFriendInst, setAutoFriendInst] = useState<InstanceWithStatus | null>(null); // 自动通过好友配置弹窗
   const [acting, setActing] = useState<Record<string, string>>({}); // 实例 id → 进行中的动作文案（启动中/升级中…）
   // 管理页信息架构：实例 / 用户 / 系统 三个 Tab（此前 7 个区块一条长滚动，找东西全靠翻）。
   // 记住上次停留的 Tab（sessionStorage），升级轮询等跨 Tab 状态不受影响——Tab 只控制渲染。
@@ -649,6 +650,7 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
                     onSecurity={() => setSecurityInst(inst)}
                     onVolume={() => setVolumeInst(inst)}
                     onIcon={() => setIconInst(inst)}
+                    onAutoFriend={() => setAutoFriendInst(inst)}
                   />
                 ))}
               </ul>
@@ -899,6 +901,16 @@ export default function Admin({ onOpenMenu, onChangePassword }: { onOpenMenu: ()
           onDone={() => {
             setRenameInst(null);
             toast('已重命名', 'ok');
+            load();
+          }}
+        />
+      )}
+      {autoFriendInst && (
+        <InstanceAutoFriend
+          inst={autoFriendInst}
+          onClose={() => setAutoFriendInst(null)}
+          onDone={() => {
+            toast('自动通过好友配置已保存', 'ok');
             load();
           }}
         />
@@ -1239,6 +1251,137 @@ function InstanceSecurity({ inst, onClose, onDone }: { inst: InstanceWithStatus;
   );
 }
 
+// 「自动通过好友」弹窗：实例级开关 + 通过间隔 + 自定义欢迎语 + 关键词(完全等于)→群 映射 + 执行日志。
+const EMPTY_AUTO_FRIEND: import('../api').AutoFriendConfig = {
+  enabled: false,
+  intervalSec: 60,
+  welcomeText: '',
+  ambiguousReply: '关键词匹配到多个群，请只发送一个关键词',
+  keywordGroups: [],
+  dailyLimit: 50,
+};
+
+function InstanceAutoFriend({ inst, onClose, onDone }: { inst: InstanceWithStatus; onClose: () => void; onDone: () => void }) {
+  const [cfg, setCfg] = useState<import('../api').AutoFriendConfig>(inst.autoFriend || EMPTY_AUTO_FRIEND);
+  const [available, setAvailable] = useState(false);
+  const [log, setLog] = useState('');
+  const [loaded, setLoaded] = useState(false);
+  const [err, setErr] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    api.getInstanceAutoFriend(inst.id).then((v) => {
+      if (!alive) return;
+      setCfg(v.config || EMPTY_AUTO_FRIEND);
+      setAvailable(!!v.available);
+      setLog(v.log || '');
+      setLoaded(true);
+    }).catch((e: any) => {
+      if (!alive) return;
+      setErr(e.message || '读取配置失败');
+      setLoaded(true);
+    });
+    return () => { alive = false; };
+  }, [inst.id]);
+
+  const refreshLog = async () => {
+    try {
+      const r = await api.getInstanceAutoFriendLog(inst.id);
+      setLog(r.log || '');
+    } catch { /* ignore */ }
+  };
+
+  const setRule = (i: number, field: 'keyword' | 'group', value: string) => {
+    setCfg((c) => ({
+      ...c,
+      keywordGroups: c.keywordGroups.map((r, idx) => (idx === i ? { ...r, [field]: value } : r)),
+    }));
+  };
+
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErr('');
+    setBusy(true);
+    try {
+      await api.setInstanceAutoFriend(inst.id, cfg);
+      onDone();
+      onClose();
+    } catch (e: any) {
+      setErr(e.message || '保存失败');
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <div className="modal-mask" onClick={onClose}>
+      <form className="card modal" role="dialog" aria-modal="true" onClick={(e) => e.stopPropagation()} onSubmit={submit} style={{ maxWidth: 620 }}>
+        <h2>自动通过好友 · {inst.name}</h2>
+        {loaded && !available && (
+          <div className="error">当前实例镜像不支持此功能，请先在实例菜单点「升级实例」更新镜像。</div>
+        )}
+        <label className="field-label" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <input type="checkbox" checked={cfg.enabled} onChange={(e) => setCfg((c) => ({ ...c, enabled: e.target.checked }))} />
+          启用自动通过好友（仅本实例生效，其他实例不受影响）
+        </label>
+        <div style={{ display: 'flex', gap: 12 }}>
+          <label className="s-field" style={{ flex: 1 }}>
+            <span className="field-label">通过间隔（秒 / 人）</span>
+            <input className="input" type="number" min={10} max={3600} value={cfg.intervalSec}
+              onChange={(e) => setCfg((c) => ({ ...c, intervalSec: Number(e.target.value) }))} />
+          </label>
+          <label className="s-field" style={{ flex: 1 }}>
+            <span className="field-label">每日动作上限</span>
+            <input className="input" type="number" min={1} max={500} value={cfg.dailyLimit}
+              onChange={(e) => setCfg((c) => ({ ...c, dailyLimit: Number(e.target.value) }))} />
+          </label>
+        </div>
+        <label className="field-label" htmlFor="af-welcome">通过后自动回复（欢迎语，可留空）</label>
+        <textarea id="af-welcome" className="input" maxLength={500} rows={3} style={{ resize: 'vertical' }}
+          placeholder="例如：你好，请发送关键词获取对应的群"
+          value={cfg.welcomeText} onChange={(e) => setCfg((c) => ({ ...c, welcomeText: e.target.value }))} />
+        <label className="field-label" htmlFor="af-ambiguous">一条消息命中多个关键词时自动回复</label>
+        <input id="af-ambiguous" className="input" maxLength={200} value={cfg.ambiguousReply}
+          onChange={(e) => setCfg((c) => ({ ...c, ambiguousReply: e.target.value }))} />
+        <div className="field-label">关键词 → 群（完全等于匹配；一个关键词对应一个群）</div>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+          {cfg.keywordGroups.map((r, i) => (
+            <div key={i} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+              <input className="input" style={{ flex: 1 }} placeholder="关键词" maxLength={60} value={r.keyword}
+                onChange={(e) => setRule(i, 'keyword', e.target.value)} />
+              <span className="muted">→</span>
+              <input className="input" style={{ flex: 2 }} placeholder="群名（精确）" maxLength={80} value={r.group}
+                onChange={(e) => setRule(i, 'group', e.target.value)} />
+              <button type="button" className="btn" onClick={() => setCfg((c) => ({
+                ...c, keywordGroups: c.keywordGroups.filter((_, idx) => idx !== i),
+              }))}>删</button>
+            </div>
+          ))}
+          <button type="button" className="btn" onClick={() => setCfg((c) => ({
+            ...c, keywordGroups: [...c.keywordGroups, { keyword: '', group: '' }],
+          }))}>+ 添加规则</button>
+        </div>
+        <div className="muted small" style={{ marginTop: 8 }}>
+          任意时间内任意消息参与匹配；命中多条规则按上面填写的内容回复错误提示。拉群要求该账号对目标群有邀请权限，若群开启「群聊邀请确认」需群主确认。有人正在查看/操作该实例桌面时自动化会自动暂停。
+        </div>
+        <div className="field-label" style={{ marginTop: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+          <span>执行日志（最近 200 行）</span>
+          <button type="button" className="btn-text" onClick={refreshLog}>刷新</button>
+        </div>
+        <pre style={{ maxHeight: 140, overflow: 'auto', fontSize: 11, whiteSpace: 'pre-wrap', margin: 0 }}>
+          {log || '暂无日志'}
+        </pre>
+        {err && <div className="error">{err}</div>}
+        <div className="modal-actions">
+          <button type="button" className="btn" onClick={onClose} disabled={busy}>取消</button>
+          <button className="btn btn-primary" disabled={busy || !loaded}>保存</button>
+        </div>
+      </form>
+    </div>
+  );
+}
+
 function DeleteInstance({ inst, onClose, onDone }: { inst: InstanceWithStatus; onClose: () => void; onDone: () => void }) {
   const [purge, setPurge] = useState(false);
   const [err, setErr] = useState('');
@@ -1307,6 +1450,7 @@ function InstanceAdminCard({
   onSecurity,
   onVolume,
   onIcon,
+  onAutoFriend,
 }: {
   inst: InstanceWithStatus;
   no: number;
@@ -1325,6 +1469,7 @@ function InstanceAdminCard({
   onSecurity: () => void;
   onVolume: () => void;
   onIcon: () => void;
+  onAutoFriend: () => void;
 }) {
   const wx = inst.wechat;
   const busy = BUSY_PHASES.includes(wx.phase);
@@ -1343,7 +1488,11 @@ function InstanceAdminCard({
   else if (createFailed) badge = { text: '创建失败', cls: 'tag-off' };
   else if (offline) badge = { text: inst.runtime === 'missing' ? '未创建' : '已停止', cls: 'tag-muted' }; // 停止不是错误：灰色
   else if (busy) badge = { text: '处理中', cls: 'tag-busy' };
-  else if (installed) badge = { text: '在线', cls: 'tag-on' };
+  else if (installed && inst.appType === 'wechat') {
+    badge = inst.loginState === 'logged_in'
+      ? { text: '登录', cls: 'tag-busy' }
+      : { text: '未登录', cls: 'tag-off' };
+  } else if (installed) badge = { text: '在线', cls: 'tag-on' };
   else badge = { text: '待安装', cls: 'tag-warn' };
 
   let sub: string;
@@ -1374,6 +1523,9 @@ function InstanceAdminCard({
     { label: '重命名', onClick: onRename },
     { label: '分配账户', onClick: onAssign },
     { label: '图标', title: '内置图标 / 上传图片裁剪', onClick: onIcon },
+    ...(inst.appType === 'wechat'
+      ? [{ label: '自动通过好友', title: '自动通过、自动欢迎、关键词拉群', onClick: onAutoFriend }]
+      : []),
     { label: '内存安全阈值', title: '内存阈值自愈', onClick: onSecurity },
     { label: '数据卷', title: '备份/恢复、上传 PC 微信数据、文件管理', onClick: onVolume },
     { sep: true },
@@ -1960,6 +2112,7 @@ function CreateInstance({ subs, onClose, onDone }: { subs: PanelUser[]; onClose:
   const [sel, setSel] = useState<Set<string>>(new Set());
   const [err, setErr] = useState('');
   const [busy, setBusy] = useState(false);
+  const [enableAutoFriend, setEnableAutoFriend] = useState(false);
   const { toast } = useUI();
   // 未使用的旧数据卷（之前删除实例但未勾选「彻底清除」时保留下来的），允许在此复用以继承聊天记录。
   const [orphans, setOrphans] = useState<{ name: string; createdAt?: string }[]>([]);
@@ -1984,7 +2137,10 @@ function CreateInstance({ subs, onClose, onDone }: { subs: PanelUser[]; onClose:
     setBusy(true);
     try {
       // 服务端登记后立即返回、后台建容器（可能要先拉镜像）：关掉弹窗，进度和结果看实例列表（#129）
-      await api.createInstance(name.trim(), [...sel], reuse || undefined, appType);
+      await api.createInstance(
+        name.trim(), [...sel], reuse || undefined, appType,
+        appType === 'wechat' && enableAutoFriend ? { enabled: true } : undefined,
+      );
       toast('实例已登记，正在后台创建，进度见实例列表', 'info');
       onDone();
     } catch (e: any) {
@@ -2023,6 +2179,12 @@ function CreateInstance({ subs, onClose, onDone }: { subs: PanelUser[]; onClose:
         )}
         {appType === 'qq' && (
           <div className="muted small">QQ 为腾讯官方 Linux 版，安装包从腾讯官方下载（约 180MB）。</div>
+        )}
+        {appType === 'wechat' && (
+          <label className="field-label" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <input type="checkbox" checked={enableAutoFriend} onChange={(e) => setEnableAutoFriend(e.target.checked)} />
+            创建后启用「自动通过好友」（可随时在实例菜单里关闭或配置欢迎语与关键词拉群）
+          </label>
         )}
         <div className="field-label">允许访问的子账号（管理员默认可访问全部）</div>
         <ChipMultiSelect

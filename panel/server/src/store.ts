@@ -40,11 +40,48 @@ export function instanceAppType(i: Instance): AppType {
   return i.appType && APP_TYPES.includes(i.appType) ? i.appType : 'wechat';
 }
 
+// 实例级「自动通过好友 + 自动欢迎 + 关键词拉群」配置（默认全部关闭，仅微信实例生效）。
+// 关键词精确匹配；一个关键词对应一个群；一条消息命中多条规则时回复 ambiguousReply。
+export interface AutoFriendRule {
+  keyword: string;
+  group: string;
+}
+export interface AutoFriendConfig {
+  enabled: boolean;
+  intervalSec: number; // 每通过一个好友至少间隔多少秒
+  welcomeText: string; // 通过后自动发送的欢迎语
+  ambiguousReply: string; // 命中多条规则时回复的内容
+  keywordGroups: AutoFriendRule[];
+  dailyLimit: number; // 每日自动动作上限（防风控）
+}
+export const DEFAULT_AUTO_FRIEND: AutoFriendConfig = {
+  enabled: false,
+  intervalSec: 60,
+  welcomeText: '',
+  ambiguousReply: '关键词匹配到多个群，请只发送一个关键词',
+  keywordGroups: [],
+  dailyLimit: 50,
+};
+export function autoFriendOf(i: Instance): AutoFriendConfig {
+  const c = i.autoFriend;
+  if (!c) return { ...DEFAULT_AUTO_FRIEND };
+  return {
+    enabled: !!c.enabled,
+    intervalSec: Number.isFinite(c.intervalSec) ? c.intervalSec : DEFAULT_AUTO_FRIEND.intervalSec,
+    welcomeText: typeof c.welcomeText === 'string' ? c.welcomeText : '',
+    ambiguousReply: typeof c.ambiguousReply === 'string' && c.ambiguousReply
+      ? c.ambiguousReply : DEFAULT_AUTO_FRIEND.ambiguousReply,
+    keywordGroups: Array.isArray(c.keywordGroups) ? c.keywordGroups : [],
+    dailyLimit: Number.isFinite(c.dailyLimit) ? c.dailyLimit : DEFAULT_AUTO_FRIEND.dailyLimit,
+  };
+}
+
 export interface Instance {
   id: string; // 短 id，用于容器/卷命名
   name: string; // 显示名
   appType?: AppType; // 承载的应用类型；缺省（老实例）= wechat（见 instanceAppType）
   icon?: string; // 自定义图标：data: 图片(base64) 或 builtin:<key>；缺省按 appType 取默认图标
+  autoFriend?: AutoFriendConfig; // 实例级自动通过好友 / 欢迎 / 关键词拉群配置（缺省=关闭）
   containerName: string; // woc-wx-<id>
   volumeName: string; // woc-data-<id>
   kasmUser: string; // 随机生成，服务端注入反代，永不下发前端
@@ -260,6 +297,7 @@ export function publicInstance(i: Instance) {
     name: i.name,
     appType: instanceAppType(i), // 老实例无字段时回退 wechat
     icon: i.icon,
+    autoFriend: autoFriendOf(i),
     createdAt: i.createdAt,
     createdBy: i.createdBy,
     memSoftLimitMB: i.memSoftLimitMB,
@@ -396,6 +434,50 @@ export function setInstanceIcon(id: string, icon: string | null) {
   }
   persist();
   return publicInstance(inst);
+}
+
+// 设置实例级自动通过好友配置。严格校验：关键词精确匹配、一个关键词只对应一个群，避免误拉群。
+export function setInstanceAutoFriend(id: string, input: Partial<AutoFriendConfig>): AutoFriendConfig {
+  const inst = findInstance(id);
+  if (!inst) throw new Error('实例不存在');
+  if (instanceAppType(inst) !== 'wechat') throw new Error('仅微信实例支持自动通过好友');
+  const cur = autoFriendOf(inst);
+  const b = input && typeof input === 'object' ? input : {};
+  const enabled = b.enabled === undefined ? cur.enabled : !!b.enabled;
+  const intervalSec = b.intervalSec === undefined ? cur.intervalSec : b.intervalSec;
+  const dailyLimit = b.dailyLimit === undefined ? cur.dailyLimit : b.dailyLimit;
+  if (!Number.isInteger(intervalSec) || intervalSec < 10 || intervalSec > 3600) {
+    throw new Error('通过间隔需为 10-3600 秒之间的整数');
+  }
+  if (!Number.isInteger(dailyLimit) || dailyLimit < 1 || dailyLimit > 500) {
+    throw new Error('每日上限需为 1-500 之间的整数');
+  }
+  const welcomeText = b.welcomeText === undefined ? cur.welcomeText : String(b.welcomeText ?? '');
+  const ambiguousReply = b.ambiguousReply === undefined ? cur.ambiguousReply : String(b.ambiguousReply ?? '');
+  if (welcomeText.length > 500) throw new Error('欢迎语不能超过 500 字');
+  if (ambiguousReply.length > 200) throw new Error('歧义提示不能超过 200 字');
+  const rawRules = b.keywordGroups === undefined ? cur.keywordGroups : b.keywordGroups;
+  if (!Array.isArray(rawRules) || rawRules.length > 200) throw new Error('关键词规则最多 200 条');
+  const seen = new Set<string>();
+  const keywordGroups: AutoFriendRule[] = rawRules.map((r: any) => {
+    const keyword = String(r?.keyword ?? '').trim();
+    const group = String(r?.group ?? '').trim();
+    if (!keyword || keyword.length > 60) throw new Error('关键词需为 1-60 个字符');
+    if (!group || group.length > 80) throw new Error('群名需为 1-80 个字符');
+    if (seen.has(keyword)) throw new Error(`关键词「${keyword}」重复：一个关键词只能对应一个群`);
+    seen.add(keyword);
+    return { keyword, group };
+  });
+  inst.autoFriend = {
+    enabled,
+    intervalSec,
+    welcomeText: welcomeText.trim(),
+    ambiguousReply: ambiguousReply.trim() || DEFAULT_AUTO_FRIEND.ambiguousReply,
+    keywordGroups,
+    dailyLimit,
+  };
+  persist();
+  return autoFriendOf(inst);
 }
 
 // 记下 / 清除「容器没建成」的原因（见 Instance.createError）。实例已被删掉时静默忽略（后台创建与删除可能前后脚）。

@@ -46,11 +46,29 @@ export const APP_PROFILES: Record<AppType, AppProfile> = {
   custom: { label: '自定义应用', needsInstall: true, enterHint: '', updateLabel: '更新' },
 };
 export const appProfile = (t?: AppType): AppProfile => APP_PROFILES[t ?? 'wechat'] ?? APP_PROFILES.wechat;
+export interface AutoFriendRule {
+  keyword: string; // 精确匹配
+  group: string; // 群名（精确匹配）
+}
+export interface AutoFriendConfig {
+  enabled: boolean;
+  intervalSec: number;
+  welcomeText: string;
+  ambiguousReply: string;
+  keywordGroups: AutoFriendRule[];
+  dailyLimit: number;
+}
+export interface AutoFriendView {
+  config: AutoFriendConfig;
+  available: boolean;
+  log: string;
+}
 export interface PanelInstance {
   id: string;
   name: string;
   appType?: AppType; // 缺省（老实例）= wechat
   icon?: string; // 自定义图标：data: 图片 / builtin:<key>；缺省按 appType 取默认图标
+  autoFriend?: AutoFriendConfig;
   createdAt: string;
   createdBy: string;
   memSoftLimitMB?: number;
@@ -68,6 +86,7 @@ export interface MemLimits {
 export interface InstanceWithStatus extends PanelInstance {
   runtime: RuntimeState;
   wechat: WechatStatus;
+  loginState?: 'logged_in' | 'logged_out'; // 微信实例登录态（AT-SPI 检测）；非微信实例为 logged_out
   imageVersion?: string | null; // 实例镜像版本（CI 发布版如 "1.4.0"；自构建为镜像短 id；容器缺失为 null）
   provision?: ProvisionInfo; // 容器还没建成时才有（#129）
 }
@@ -323,11 +342,20 @@ export const api = {
 
   // 微信实例
   listInstances: () => req<{ instances: InstanceWithStatus[] }>('/api/instances'),
-  createInstance: (name: string, allowedUserIds: string[] = [], reuseVolume?: string, appType: AppType = 'wechat') =>
+  createInstance: (name: string, allowedUserIds: string[] = [], reuseVolume?: string, appType: AppType = 'wechat', autoFriend?: Partial<AutoFriendConfig>) =>
     req<{ instance: PanelInstance; started?: boolean }>('/api/admin/instances', {
       method: 'POST',
-      body: JSON.stringify({ name, allowedUserIds, reuseVolume: reuseVolume || undefined, appType }),
+      body: JSON.stringify({ name, allowedUserIds, reuseVolume: reuseVolume || undefined, appType, autoFriend }),
     }),
+  getInstanceAutoFriend: (id: string) =>
+    req<AutoFriendView>(`/api/admin/instances/${id}/auto-friend`),
+  setInstanceAutoFriend: (id: string, config: Partial<AutoFriendConfig>) =>
+    req<{ config: AutoFriendConfig; available: boolean }>(`/api/admin/instances/${id}/auto-friend`, {
+      method: 'PUT',
+      body: JSON.stringify(config),
+    }),
+  getInstanceAutoFriendLog: (id: string) =>
+    req<{ log: string }>(`/api/admin/instances/${id}/auto-friend/log`),
   regenMachineId: (id: string) =>
     req(`/api/admin/instances/${id}/regen-machine-id`, { method: 'POST' }),
   getInstanceMemLimits: (id: string) =>

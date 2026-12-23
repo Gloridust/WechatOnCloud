@@ -49,8 +49,10 @@ RUN set -eux; \
         libatomic1 libxdamage1 libxkbcommon-x11-0 \
         libxcb-icccm4 libxcb-image0 libxcb-keysyms1 libxcb-render-util0 libxcb-xkb1 libxcb-cursor0 \
         # WeChatAppEx 是 Chromium 内核，需 GTK3 全家桶 + 一组 X 扩展 + cups
-        libgtk-3-0 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 libcups2 \
-        libxcomposite1 libxrandr2 libxfixes3 libxtst6 libxshmfence1 libdrm2; \
+  libgtk-3-0 libatk1.0-0 libatk-bridge2.0-0 libatspi2.0-0 libcups2 \
+  libxcomposite1 libxrandr2 libxfixes3 libxtst6 libxshmfence1 libdrm2 \
+  # 登录态检测 + 自动通过好友/关键词拉群：Qt 无障碍树（AT-SPI）依赖，见 docker/woc-auto-friend.py
+  python3 python3-gi gir1.2-atspi-2.0 at-spi2-core; \
     chromium --version; \
     rm -f /etc/apt/sources.list.d/woc-chromium-pin.list /etc/apt/preferences.d/woc-chromium-pin; \
     mv /woc-apt-bak/sources.list /etc/apt/sources.list; \
@@ -159,6 +161,9 @@ RUN set -eux; \
 # 微信下载/解压控制脚本（运行时由面板经 docker exec 触发，状态写入数据卷 /config/.woc-state）
 COPY wechat-ctl.sh /woc/wechat-ctl.sh
 RUN chmod 755 /woc/wechat-ctl.sh
+# 实例内自动化守护（登录态检测 / 自动通过好友 / 自动欢迎 / 关键词拉群）
+COPY woc-auto-friend.py /woc/woc-auto-friend.py
+RUN chmod 755 /woc/woc-auto-friend.py
 
 # v1.2.0 多应用：应用定义（app-defs.sh，被 autostart/app-ctl 引用）+ 通用安装/状态控制（app-ctl.sh，
 # 微信委托回 wechat-ctl.sh、其它应用各自实现）。app-defs.sh 是被 source 的、不需可执行位。

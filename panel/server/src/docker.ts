@@ -1545,6 +1545,117 @@ export async function wechatStatus(inst: Instance): Promise<WechatStatus> {
   }
 }
 
+// ---------- 微信登录态 + 自动通过好友（AT-SPI 界面自动化） ----------
+// 探测需要一次 exec + AT-SPI 树遍历，故缓存 20s；失败沿用上次值最多 60s，避免列表刷新抖动。
+const LOGIN_CACHE_MS = 20_000;
+const lastLogin = new Map<string, { st: 'logged_in' | 'logged_out'; at: number }>();
+
+export async function wechatLoginState(inst: Instance): Promise<'logged_in' | 'logged_out'> {
+  const cached = lastLogin.get(inst.id);
+  if (cached && Date.now() - cached.at < LOGIN_CACHE_MS) return cached.st;
+  try {
+    const raw = await execCapture(inst, ['python3', '/woc/woc-auto-friend.py', '--check-login']);
+    const line = raw.trim().split('\n').reverse().find((l) => l.trim().startsWith('{')) || '';
+    const obj = line ? JSON.parse(line) : {};
+    const st = obj?.loggedIn === true ? 'logged_in' : 'logged_out';
+    lastLogin.set(inst.id, { st, at: Date.now() });
+    return st;
+  } catch {
+    return cached && Date.now() - cached.at < STATUS_GRACE_MS ? cached.st : 'logged_out';
+  }
+}
+
+// R5：面板调用实例内工具前必须能力探测，旧镜像给出「需升级实例」的人话。
+export async function autoFriendAvailable(inst: Instance): Promise<boolean> {
+  try {
+    const out = await execCapture(inst, ['sh', '-c', 'test -x /woc/woc-auto-friend.py && echo yes']);
+    return out.trim() === 'yes';
+  } catch {
+    return false;
+  }
+}
+
+// 经 stdin 把内容安全写入容器内文件：用户输入永不拼进 shell 命令（R7）。
+async function execWriteFile(inst: Instance, path: string, content: string): Promise<void> {
+  const exec = await execCreate(docker.getContainer(inst.containerName), {
+    Cmd: ['sh', '-c', 'mkdir -p /config/.woc-state && cat > "$1"', 'sh', path],
+    AttachStdin: true,
+    AttachStdout: true,
+    AttachStderr: true,
+    Tty: false,
+    User: 'abc',
+  });
+  const stream = await exec.start({ hijack: true, stdin: true });
+  await new Promise<void>((resolve, reject) => {
+    let err = '';
+    const stdout = { write: () => {} } as any;
+    const stderr = { write: (b: Buffer) => { err += b.toString('utf8'); } } as any;
+    docker.modem.demuxStream(stream, stdout, stderr);
+    stream.on('end', async () => {
+      try {
+        const info = await exec.inspect();
+        if (info.ExitCode && info.ExitCode !== 0) {
+          reject(new Error(err.trim() || `写入失败，退出码 ${info.ExitCode}`));
+        } else {
+          resolve();
+        }
+      } catch (e) {
+        reject(e);
+      }
+    });
+    stream.on('error', reject);
+    stream.end(content, 'utf8');
+  });
+}
+
+async function autoFriendDaemonRunning(inst: Instance): Promise<boolean> {
+  try {
+    const out = await execCapture(inst, ['sh', '-c', "pgrep -f '[w]oc-auto-friend.py' | head -n 1"]);
+    return !!out.trim();
+  } catch {
+    return false;
+  }
+}
+
+async function ensureAutoFriendDaemon(inst: Instance): Promise<void> {
+  if (await autoFriendDaemonRunning(inst)) return;
+  const exec = await execCreate(docker.getContainer(inst.containerName), {
+    Cmd: ['sh', '-c', 'nohup python3 /woc/woc-auto-friend.py >/dev/null 2>&1 </dev/null &'],
+    AttachStdout: false,
+    AttachStderr: false,
+    Tty: false,
+    User: 'abc',
+  });
+  await exec.start({ Detach: true });
+  appendInstanceLog(inst.id, '[auto-friend] 已启动自动通过好友守护进程');
+}
+
+async function stopAutoFriendDaemon(inst: Instance): Promise<void> {
+  await execCapture(inst, ['sh', '-c', "pkill -f '[w]oc-auto-friend.py' || true"]).catch(() => {});
+}
+
+// 把配置 + 控制权状态同步进实例，并按开关启停守护进程。busy=true 时守护暂停一切点击。
+export async function syncAutoFriendConfig(
+  inst: Instance,
+  cfg: import('./store.js').AutoFriendConfig,
+  busy: boolean,
+): Promise<void> {
+  if (!(await autoFriendAvailable(inst))) {
+    throw new Error('实例镜像不支持自动通过好友，请在管理页「升级实例」更新镜像后再开启');
+  }
+  await execWriteFile(inst, '/config/.woc-state/auto-friend.json', JSON.stringify({ ...cfg, busy, stop: false }));
+  if (cfg.enabled) await ensureAutoFriendDaemon(inst);
+  else await stopAutoFriendDaemon(inst);
+}
+
+export async function readAutoFriendLog(inst: Instance): Promise<string> {
+  try {
+    return await execCapture(inst, ['sh', '-c', 'tail -n 200 /config/.woc-state/auto-friend.log 2>/dev/null || true']);
+  } catch {
+    return '';
+  }
+}
+
 // 拉取微信镜像（首次部署/更新镜像用）。
 // 并发合并：创建实例/单实例升级/一键升级可能同时触发拉取，同一时刻只跑一个（后来者共享结果；
 // 其 onProgress 不再接收进度——要看进度用 imagePullProgress()，它对所有调用方都有效）。
