@@ -13,7 +13,7 @@
     "@fastify/static": "^7.0.4",
     "bcryptjs": "^2.4.3",
     "dockerode": "^4.0.2",
-    "fastify": "^4.28.1",
+    "fastify": "^5.12.10",
     "http-proxy": "^1.18.1",
     "tsx": "^4.19.2"
   },
