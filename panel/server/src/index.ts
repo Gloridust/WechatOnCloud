@@ -125,6 +125,7 @@ import {
 import { CURRENT_VERSION, versionInfo, ensureChecked, checkForUpdate, startUpdateChecker } from './version.js';
 import { triggerSelfUpdate } from './self-update.js';
 import { agentEnabled } from './agent.js';
+import { parseCookies } from './cookies.js';
 import { GiB, MiB, readBody, receiveFile, spoolUpload, cleanSpoolDir, type Spooled } from './upload.js';
 import { appendInstanceLog, readInstanceLog, appendPanelLog, readPanelLog, pruneOldLogs, filterSince, rangeToMs, DIAG_RANGES } from './logs.js';
 
@@ -2004,17 +2005,6 @@ app.setNotFoundHandler((req, reply) => {
 });
 
 // ---------- 启动 + WebSocket 升级（同样校验会话） ----------
-function parseCookies(header?: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!header) return out;
-  for (const part of header.split(';')) {
-    const idx = part.indexOf('=');
-    if (idx === -1) continue;
-    out[part.slice(0, idx).trim()] = decodeURIComponent(part.slice(idx + 1).trim());
-  }
-  return out;
-}
-
 // ws 拒绝日志限流：key=实例id+原因，60s 内重复的不再落盘。返回 true 表示"本次应被抑制"。
 // 目的是既保住可诊断性（每种原因至少留一条），又不让 2s 一次的重连把日志刷爆。
 const wsRejectSeen = new Map<string, number>();
